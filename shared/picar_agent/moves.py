@@ -5,9 +5,11 @@ picar_base's answer into words for the AI, and checks with the camera that the c
 moved (or turned) as far as it was told.
 """
 
+import math
 from dataclasses import dataclass
 
 from camera import CAMERA_DOWN, CameraDown
+from odometry import advance
 from picture_math import picture_change, turned_deg
 from task_state import BACK_UP_M
 
@@ -55,9 +57,27 @@ NOT_MOVING_END = " Do not drive again: finish with DONE and tell the user to che
 # of 120 did not move it, and the AI was told it had turned (2026-11-24).
 TURN_PART = 0.25
 TURN_MIN_DEG = 8.0
+TURN_STUCK_MARK = "before you turn again"   # in both stuck notes: explore looks for it
 TURN_STUCK = (" The camera picture says the car turned only about {real:.0f} degrees, not {asked:.0f}: "
               "something low or soft may block it, which the safety system cannot see. Back up "
-              "{back:g} m (drive with distance_m {neg:g}) before you turn again.")
+              "{back:g} m (drive with distance_m {neg:g}) " + TURN_STUCK_MARK + ".")
+# When the turn cannot be measured (a smooth picture: a plastic bag right in front of the lens), a big
+# turn must change the picture or the distance reading. On the real car three turns of 90 with the nose
+# in a soft bag changed the picture by 4-12 (earlier stuck turns 1.7 and 17.6), real turns by 20-45
+# (2026-11-25); but in the twin's plain room a real turn of 90 changed it by only 12, and the distance
+# reading went from 0.71 m to the far wall. So stuck = neither the camera nor the sensor saw a change.
+TURN_CHECK_DEG = 45.0
+TURN_STILL_CHANGE = 15.0
+TURN_SAME_RANGE_M = 0.05   # distance readings this close count as unchanged
+TURN_HARDLY = (" The camera picture hardly changed, so the car probably did not turn {asked:.0f} degrees: "
+               "something low or soft may block it, which the safety system cannot see. Back up "
+               "{back:g} m (drive with distance_m {neg:g}) " + TURN_STUCK_MARK + ".")
+
+# The camera is the second guard in front: the distance sensor does not hear soft things. On the real
+# car the nose went into a plastic bag, and four turns pushed against it for 100 s (2026-11-25).
+NO_FLOOR = ("Did not move: the camera sees no empty floor in front of the car, so something is right in "
+            "front that the distance sensor does not hear (something soft like a bag or cloth, or low). "
+            "Driving forward does nothing: back up {back:g} m (drive with distance_m {neg:g}), then turn.")
 
 
 def not_moving(n):
@@ -87,6 +107,8 @@ class Moves:
         early ("" if it drove the whole way), and whether something in front stopped it."""
         task = self.task
         driven, answer = self.client.move(distance, steering)
+        task.last_move_m = driven
+        task.pose = advance(task.pose, driven, self.turned(driven, steering))
         moved = abs(driven) >= MIN_MOVE_M
         if moved:   # whatever the car was standing at is behind it now
             task.leave_spot()
@@ -110,10 +132,13 @@ class Moves:
             return driven, f"Stopped early: {STOP_REASONS.get(answer.reason, answer.reason)}.", False
         return driven, "", False
 
+    def turned(self, driven, steering):
+        """How far a drive turned the car (degrees, positive = left), by the steering."""
+        return self.car.turn_deg_per_m * driven * steering / self.car.max_steering_deg
+
     def drove(self, driven, steering, stop):
         """A drive in words."""
-        car = self.car
-        turned = car.turn_deg_per_m * driven * steering / car.max_steering_deg
+        turned = self.turned(driven, steering)
         return (f"Drove {driven:+.2f} m with steering {steering:+.0f}, the heading changed "
                 f"about {turned:+.0f} degrees (positive = left). {stop}").strip()
 
@@ -138,10 +163,21 @@ class Moves:
         self.task.not_moving += 1
         return f" {not_moving(self.task.not_moving)}" if self.task.not_moving >= 2 else STILL_ONCE
 
-    def picture_with_notes(self, text, before=None, turn_deg=None):
+    def range_changed(self, before):
+        """True if the distance sensor now reads clearly differently from before (None: no reading,
+        which cannot tell)."""
+        after = self.client.range_ahead()
+        if before is None or after is None:
+            return False
+        if math.isinf(before) or math.isinf(after):
+            return before != after
+        return abs(after - before) > TURN_SAME_RANGE_M
+
+    def picture_with_notes(self, text, before=None, turn_deg=None, range_before=None):
         """Take the picture for a tool result. If the car has just got stuck, ask
         the camera what it is stuck at. before: the picture from before a finished drive,
-        to check that the car really moved; turn_deg: how far that drive should have turned it."""
+        to check that the car really moved; turn_deg: how far that drive should have turned it;
+        range_before: the distance reading from before that turn."""
         task = self.task
         try:
             picture = self.client.take_picture()
@@ -154,6 +190,10 @@ class Moves:
             real = turned_deg(before, picture, self.car.camera_fov_deg)
             if real is not None and abs(real) < max(TURN_MIN_DEG, TURN_PART * abs(turn_deg)):
                 note = TURN_STUCK.format(real=abs(real), asked=abs(turn_deg), back=BACK_UP_M, neg=-BACK_UP_M)
+            elif (real is None and abs(turn_deg) >= TURN_CHECK_DEG
+                  and picture_change(before, picture) < TURN_STILL_CHANGE
+                  and not self.range_changed(range_before)):
+                note = TURN_HARDLY.format(asked=abs(turn_deg), back=BACK_UP_M, neg=-BACK_UP_M)
         text = text + note + task.status_note()
         self.log.save(picture, "shown to the AI", answer=text)
         return text, picture

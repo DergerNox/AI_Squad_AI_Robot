@@ -24,6 +24,7 @@ import camera
 import car_client
 import car_config
 import picar_tools
+import moves
 import questions
 
 SHARED = pathlib.Path(__file__).resolve().parents[2]   # shared/picar_agent/test -> shared
@@ -67,7 +68,7 @@ class FakeCar:
     stale_first: after each look or move, RAI first hands out the last picture again
     (taken before the move), as it does when the next picture has not arrived yet.
 
-    range_m: what the distance sensor reads.
+    range_m: what the distance sensor reads. next_range_m: what it reads after the next move.
 
     moving: a move that drives changes the picture (a new shade of grey), as a car that
     really moves does; False: the wheels do not turn (a loose motor cable).
@@ -87,6 +88,7 @@ class FakeCar:
         self.last_frame = 0.0
         self.last_image = self.image
         self.range_m = math.inf
+        self.next_range_m = None
         self.moving = True
 
     def receive_message(self, topic, **kwargs):
@@ -115,6 +117,8 @@ class FakeCar:
         assert target == "/picar/move"
         self.calls.append("move")
         self.moves.append(request)
+        if self.next_range_m is not None:
+            self.range_m, self.next_range_m = self.next_range_m, None
         result = self.results.pop(0) if self.results else ("done", 1.0, 4.0)
         if result is None:
             return ROS2Message(payload=None)
@@ -145,6 +149,10 @@ class FakeVision:
         self.box_bottom = ["upper half"]
         self.same = ["yes"]   # compared with the first sighting (SAME, CLOSE_UP): in order, the last repeats
         self.box_x = (0.4, 0.6)   # where across the picture the located box is (LOCATE)
+        # The empty floor ahead (FLOOR): how far down the picture its box starts (0.5: the horizon, all
+        # free), in order, the last repeats; None: no empty floor in sight; "": no answer;
+        # (x1, top, x2): a box of floor only from x1 to x2 across
+        self.floor_top = [0.5]
         self.pictures = []    # how many pictures came with each question
 
     def invoke(self, messages, config=None):
@@ -164,6 +172,14 @@ class FakeVision:
                 return SimpleNamespace(content=self.crop_name)
             name = self.name[0] if isinstance(self.name, list) else self.name
             return SimpleNamespace(content=name or f"{colour} box")
+        if question == picar_tools.FLOOR:   # the empty floor ahead: not one of the answers
+            top = self.floor_top.pop(0) if len(self.floor_top) > 1 else self.floor_top[0]
+            if top is None or top == "":
+                return SimpleNamespace(content="[]" if top is None else "")
+            x1, top, x2 = top if isinstance(top, tuple) else (0.0, top, 1.0)
+            box = (f'{{"bbox_2d": [{round(x1 * 1000)}, {round(top * 1000)}, {round(x2 * 1000)}, 1000], '
+                   '"label": "empty floor"}}')
+            return SimpleNamespace(content=f"[{box}]")
         if question.startswith(LOCATE_START):   # where exactly: not one of the answers
             word = self.box_bottom.pop(0) if len(self.box_bottom) > 1 else self.box_bottom[0]
             if word == "none":
@@ -197,9 +213,11 @@ AGENT_MEMORY_FILE = picar_tools.MEMORY_FILE   # the real one, before the fixture
 
 @pytest.fixture(autouse=True)
 def memory_file(monkeypatch, tmp_path):
-    """Every test keeps its facts in a memory.json of its own, never the agent's."""
+    """Every test keeps its facts in a memory.json of its own, never the agent's, and its explore
+    reports in a folder of its own."""
     path = str(tmp_path / "memory.json")
     monkeypatch.setattr(picar_tools, "MEMORY_FILE", path)
+    monkeypatch.setenv("PICAR_REPORTS", str(tmp_path / "reports"))
     monkeypatch.delenv("PICAR_SAVE_PICTURES", raising=False)   # no picture log unless a test asks
     return path
 
@@ -444,6 +462,48 @@ def test_drive_stopped_early_says_why(tools, car):
     text = use(tools.drive, distance_m=0.5).content
     assert text.startswith("Drove +0.25 m")
     assert "Stopped early: the distance sensor had no fresh reading, just try again." in text
+
+
+# The camera guards the way too: the distance sensor does not hear soft things. On the real car the
+# nose went into a plastic bag, and four turns pushed against it for 100 s (2026-11-25).
+
+def test_drive_does_not_move_where_the_camera_sees_no_empty_floor(tools, car, vision):
+    vision.floor_top = [None]
+    text = use(tools.drive, distance_m=0.5).content
+    assert car.moves == []
+    assert text.startswith("Did not move: the camera sees no empty floor in front of the car")
+    assert "back up 0.2 m (drive with distance_m -0.2), then turn." in text
+
+
+def test_drive_stops_short_of_what_the_camera_sees_on_the_floor(tools, car, vision):
+    vision.floor_top = [0.85]
+    free = picar_tools.floor_distance(TWIN.floor, 0.85)   # about 0.5 m on the twin's floor table
+    room = free - TWIN.stop_distance_m
+    text = use(tools.drive, distance_m=0.5).content
+    assert car.moves == [move(1.0, 0.0, room / 0.2)]
+    assert f"The camera saw empty floor for only about {free:.1f} m ahead, so the car drove at most {room:.2f} m." in text
+
+
+def test_only_empty_floor_across_the_middle_counts(tools, car, vision):
+    # a fluffy slipper right in front of the lens: the model boxed a corner of floor at the far right
+    # (real pictures, 2026-11-25)
+    vision.floor_top = [(0.87, 0.85, 1.0)]
+    assert use(tools.drive, distance_m=0.5).content.startswith("Did not move: the camera sees no empty floor")
+    vision.floor_top = [(0.3, 0.85, 0.7)]
+    use(tools.drive, distance_m=0.5)
+    assert len(car.moves) == 1
+
+
+def test_drive_trusts_the_sensor_alone_when_the_floor_question_gets_no_answer(tools, car, vision):
+    vision.floor_top = [""]
+    use(tools.drive, distance_m=0.5)
+    assert car.moves == [move(1.0, 0.0, 2.5)]
+
+
+def test_reversing_and_tiny_drives_do_not_ask_about_the_floor(tools, car, vision):
+    use(tools.drive, distance_m=-0.3)
+    use(tools.drive, distance_m=0.05)
+    assert picar_tools.FLOOR not in vision.questions and len(car.moves) == 2
 
 
 def test_no_answer_from_picar_base(tools, car):
@@ -742,6 +802,68 @@ def test_blocked_turn_reverses_the_rest_with_the_steering_the_other_way(tools, c
                            "The heading changed about +50 degrees")
 
 
+def test_from_the_third_turn_in_a_row_it_is_told_to_look_around(tools, car, vision):
+    # on the real car the AI turned 30 degrees about 25 times in a row (2026-11-25)
+    vision.answers = ["no"] * 3
+    use(tools.look_around, target="black slipper")
+    first, second = use(tools.turn, angle_deg=-30).content, use(tools.turn, angle_deg=-30).content
+    third = use(tools.turn, angle_deg=-30).content
+    assert "turning in small steps is slow" not in first + second
+    assert ("You have turned 3 times in a row without looking around: turning in small steps is slow. Call "
+            "look_around (it looks left, ahead and right without moving the car) for the black slipper") in third
+    use(tools.drive, distance_m=0.3)                 # driving is not looking
+    assert "4 times in a row" in use(tools.turn, angle_deg=30).content
+    use(tools.look)                                  # looking is
+    assert "in a row" not in use(tools.turn, angle_deg=30).content
+
+
+def test_explores_own_turns_do_not_count_as_turns_in_a_row(tools, car, vision):
+    car.range_m = 0.6
+    use(tools.explore, stops=4)                      # three turns of its own
+    assert "in a row" not in use(tools.turn, angle_deg=30).content
+
+
+def test_a_turn_with_no_empty_floor_in_front_reverses_first(tools, car, vision):
+    # the real car's nose in a plastic bag the distance sensor does not hear (2026-11-25)
+    vision.floor_top = [None]
+    text = use(tools.turn, angle_deg=90).content
+    assert car.moves == [move(-1.0, -30.0, 1.0), move(1.0, 30.0, 1.25)]   # 0.2 m back, then 0.25 m forward
+    assert text.startswith("The camera saw no empty floor in front of the car")
+    assert "In all the heading changed about +90 degrees." in text
+
+
+def test_a_small_turn_with_no_empty_floor_in_front_turns_all_the_way_reversing(tools, car, vision):
+    vision.floor_top = [None]
+    text = use(tools.turn, angle_deg=30).content   # 0.15 m
+    assert car.moves == [move(-1.0, -30.0, 0.75)]
+    assert "The heading changed about +30 degrees" in text
+
+
+def test_a_turn_that_reversed_first_reverses_no_more_when_blocked(tools, car, vision):
+    # all the reversing of one turn stays within 0.2 m: nothing sees behind the car
+    vision.floor_top = [None]
+    car.results = [("done", 1.0, 4.0), ("obstacle", 0.0, 0.2)]
+    text = use(tools.turn, angle_deg=90).content
+    assert car.moves == [move(-1.0, -30.0, 1.0), move(1.0, 30.0, 1.25)]
+    assert "Safety stop: something is 0.20 m in front of the bumper." in text
+
+
+def test_a_turn_right_after_backing_up_does_not_reverse_again(tools, car, vision):
+    # reached says "back up 0.2 m", then the AI turns: the target still fills the bottom of the picture
+    vision.floor_top = [None]
+    use(tools.drive, distance_m=-0.2)
+    use(tools.look_around, target="blue box")   # looking does not count as moving
+    use(tools.turn, angle_deg=90)
+    assert car.moves == [move(-1.0, 0.0, 1.0), move(1.0, 30.0, 2.25)]
+    assert picar_tools.FLOOR not in vision.questions
+
+
+def test_a_turn_with_empty_floor_in_front_does_not_reverse(tools, car, vision):
+    vision.floor_top = [0.95]   # only a little floor, but some
+    use(tools.turn, angle_deg=90)
+    assert car.moves == [move(1.0, 30.0, 2.25)]
+
+
 def textured(seed, noise=0, shift=0):
     """A 64 x 48 camera picture of random texture (the same seed: the same scene), plus noise,
     the scene moved shift pixels to the right (as when the car turns left)."""
@@ -770,11 +892,37 @@ def test_a_turn_that_changed_the_view_says_nothing_more(tools, car):
     assert "turned only about" not in use(tools.turn, angle_deg=90).content
 
 
-def test_a_plain_view_cannot_tell_whether_the_car_turned(tools, car):
+def plain(grey):
+    """A 64 x 48 camera picture of one shade of grey: nothing to measure a turn by."""
+    return SimpleNamespace(height=48, width=64, encoding="rgb8", data=bytes([grey] * 48 * 64 * 3))
+
+
+def test_a_big_turn_that_hardly_changed_a_plain_view_says_back_up(tools, car):
+    # a plastic bag in front of the lens: the turn cannot be measured, but three turns of 90 changed the
+    # picture by only 4-12, real turns by 20-45 (real car, 2026-11-25)
     use(tools.look)
-    car.image = SimpleNamespace(height=48, width=64, encoding="rgb8", data=bytes([90] * 48 * 64 * 3))
-    car.next_image = SimpleNamespace(height=48, width=64, encoding="rgb8", data=bytes([95] * 48 * 64 * 3))
-    assert "turned only about" not in use(tools.turn, angle_deg=90).content   # a bare wall: no alarm
+    car.image, car.next_image = plain(90), plain(100)
+    text = use(tools.turn, angle_deg=90).content
+    assert "turned only about" not in text
+    assert "The camera picture hardly changed, so the car probably did not turn 90 degrees" in text
+    assert "Back up 0.2 m (drive with distance_m -0.2) before you turn again." in text
+
+
+def test_a_plain_view_after_a_turn_the_sensor_saw_says_nothing_more(tools, car):
+    # the twin's plain room: a real turn of 90 changed the picture by only 12, while the distance
+    # reading went from the red box (0.71 m) to the far wall
+    use(tools.look)
+    car.range_m, car.next_range_m = 0.71, 1.4
+    car.image, car.next_image = plain(90), plain(100)
+    assert "hardly changed" not in use(tools.turn, angle_deg=90).content
+
+
+def test_a_plain_view_that_changed_or_a_small_turn_says_nothing_more(tools, car):
+    use(tools.look)
+    car.image, car.next_image = plain(90), plain(130)
+    assert "hardly changed" not in use(tools.turn, angle_deg=90).content
+    car.image, car.next_image = plain(90), plain(95)
+    assert "hardly changed" not in use(tools.turn, angle_deg=40).content   # too small a turn to tell
 
 
 # ---------- look ----------
@@ -1161,7 +1309,7 @@ def test_explore_saves_the_main_things_it_saw_for_later_tasks(tools, car, vision
     assert "The main things are saved for later tasks." in text
     day = datetime.fromtimestamp(car.clock.time()).strftime("%Y-%m-%d")   # the fake clock's day, here
     assert picar_tools.load_memory()[-1] == (f"Seen while exploring on {day}: a white bed with a beige sheet, "
-                                             "a blue box and black clothes, a wooden dresser, a white bed, a radiator")
+                                             "a blue box and black clothes, a wooden dresser, a radiator")
 
 
 @pytest.mark.parametrize("description, things", [
@@ -1170,9 +1318,132 @@ def test_explore_saves_the_main_things_it_saw_for_later_tasks(tools, car, vision
     ("a black slipper with white patterns rests near the floor, while a white drawer is farther back",
      ["a black slipper with white patterns", "a white drawer"]),
     ("a white cabinet door, near, and a dark brown floor, far", ["a white cabinet door", "a dark brown floor"]),
+    ("a light brown wooden floor is near. a white bed frame is far. a blue bin is far. a black chair leg is near",
+     ["a light brown wooden floor", "a white bed frame", "a blue bin", "a black chair leg"]),
 ])
 def test_the_things_a_description_names(description, things):
     assert picar_tools.main_things(description) == things
+
+
+def test_what_the_real_model_described_in_the_twin_lists_only_things(tools, car, vision):
+    # the real model's descriptions of the twin (2026-11-28): fragments and the room itself were listed
+    vision.answers = [
+        "a red cube is near the floor, while the walls and ceiling are far away",
+        "a blue cylinder stands near the center, close to the floor, while the surrounding walls and floor "
+        "are grey and beige, respectively, and are farther away",
+        "a blue cylinder stands near the floor, casting a shadow, while the background consists of a distant "
+        "white wall and a gray baseboard",
+        "a red cube is near, and a yellow rectangular block is farther away",
+        "a pale gray wall is far above, a beige floor is near, and a dark brown shadow is near on the floor",
+        "the floor is a close, tan surface, while the wall behind it is a distant, light gray",
+        "a distant gray wall stretches across the background, while a light blue ceiling far above",
+        "the beige floor is near, the light gray wall is medium distance, and the pale blue ceiling is far",
+        "the walls and floor extend far into the background in muted gray and beige tones"]
+    use(tools.explore, stops=3)
+    assert picar_tools.load_memory()[-1].split(": ", 1)[1] == "a red cube, a blue cylinder, a yellow rectangular block"
+
+
+@pytest.mark.parametrize("thing, listed", [
+    ("the floor", False), ("a brown wooden floor", False), ("a dark, textured object", False),
+    ("a yellow and blue object", False), ("white walls", False), ("a white cabinet with a dark knob", True),
+    ("a dark green shoe", True), ("a pile of black clothes", True)])
+def test_plain_things_are_not_listed_as_seen(thing, listed):
+    assert picar_tools.worth_listing(thing) == listed
+
+
+@pytest.mark.parametrize("thing, listed", [
+    ("a white radiator and a green wall", "a white radiator"),
+    ("a blue box and black clothes", "a blue box and black clothes"),
+    ("a wooden dresser with light brown drawers and silver knobs", "a wooden dresser with light brown drawers and silver knobs"),
+    ("the walls and floor", ""),
+    ("a yellow and blue object", "")])                                   # not "a yellow"
+def test_each_part_of_two_things_counts_on_its_own(thing, listed):
+    assert picar_tools.listable(thing) == listed
+
+
+# What the real car described on its first explore run with the report (2026-11-29): the list had "a faint
+# white", "a close-up of a brown, textured fabric surface, likely near the floor", "a green wall visible in
+# the distant background", three things in one line, and the white door three times
+CAR_DESCRIPTIONS = [
+    "a black plastic bowl with white tissue near the floor, a patterned white bucket with black crosses mid-ground, "
+    "and a tan blanket and grey sandals in the background",
+    "a translucent plastic bag, near, sits beside a beige towel and a grey slippers on a wooden floor",
+    "a translucent white plastic bag is near the floor, a dark brown cardboard box is slightly farther back, and a "
+    "black, lumpy object rests close to the floor",
+    "a translucent, pale blue plastic surface dominates the scene, with a faint white line suggesting a crease or "
+    "edge, both near the floor",
+    "a white, soft object is near, resting against a textured tan surface that is farther away",
+    "a dark blue object is near the floor, while a light beige wall and a white door are far behind it",
+    "a close-up of a brown, textured fabric surface, likely near the floor, with a green wall visible in the "
+    "distant background",
+    "a white door with a silver handle is near, while a green wall and a brown carpet are also near, and a wooden "
+    "floor is far",
+    "a white door with a light wood floor is near, while a yellow wall is far",
+    "a translucent white plastic bag is near the floor, while a brown woven bag is slightly further back and to "
+    "the right",
+    "a dark blue, patterned object lies near the floor, while a white door stands far behind it against a green "
+    "wall",
+    "a white door stands near the floor, while a bright green wall is far behind it, with a coiled white cable "
+    "lying on the wooden floor nearby"]
+
+
+# The second run, in the corner by the door with cables (2026-11-29): the cable was listed five times
+CORNER_DESCRIPTIONS = [
+    "a translucent white plastic bag is near the floor, while a brown cardboard box is slightly farther back and to "
+    "the right",
+    "a dark blue, crumpled object lies near the floor, while a white door stands far behind it against a green wall",
+    "a white door stands near the floor, while a yellow wall and a white cord are farther back",
+    "a pale, wavy-textured surface, likely a floor or wall, is near, with subtle color variations from off-white to "
+    "light gray",
+    "a white door, close to the floor, stands against a yellow wall, which is farther back",
+    "a white cord lies coiled near the floor, while a yellow wall and a brown wooden surface are farther back",
+    "a white, textured wall is near, while a green, rough-textured wall is far to its right",
+    "a white cable lies near the floor, winding around a yellow wall and a green textured wall, with the green wall "
+    "being closer than the yellow one",
+    "a tangle of white wires lies near the floor, while a single black wire curves farther back against the wooden "
+    "wall",
+    "a white cord lies coiled near the floor, while a pale green textured wall stands farther back beside a wooden "
+    "baseboard",
+    "tangled white and black wires lie near the floor, with the white wires closer and the black wire farther back "
+    "against a wooden surface",
+    "a black croc with white fur lining is near, while a tangled white and black cable lies on the floor nearby, and "
+    "a white radiator is far against the green wall"]
+
+
+def test_the_corner_runs_descriptions_list_each_thing_once():
+    assert picar_tools.things_seen(CORNER_DESCRIPTIONS) == [
+        "a translucent white plastic bag", "a brown cardboard box", "a white door", "a white cord",
+        "a single black wire", "tangled white and black wires", "a black croc with white fur lining",
+        "a white radiator"]
+
+
+def test_the_cars_descriptions_list_only_the_things_each_once():
+    assert picar_tools.things_seen(CAR_DESCRIPTIONS) == [
+        "a black plastic bowl with white tissue", "a patterned white bucket with black crosses",
+        "a tan blanket and grey sandals", "a translucent plastic bag", "a translucent white plastic bag",
+        "a dark brown cardboard box", "a white door with a silver handle", "a brown carpet", "a brown woven bag",
+        "a coiled white cable"]
+
+
+@pytest.mark.parametrize("description, things", [
+    ("a red soda can is near, while a white line is far", ["a red soda can", "a white line"]),   # nouns
+    ("a standing lamp is far", ["a standing lamp"]),                     # not cut right after "a"
+])
+def test_names_are_not_cut_at_nouns_or_right_after_an_article(description, things):
+    assert picar_tools.main_things(description) == things
+
+
+def test_two_things_named_together_are_listed_apart():
+    assert picar_tools.things_seen(["a blue folder and a black box lie near the floor, while a white radiator and "
+                                    "a green wall are far"]) == ["a blue folder", "a black box", "a white radiator"]
+
+
+
+def test_a_thing_seen_twice_is_listed_once(tools, car, vision):
+    vision.answers = ["a red box is near, while white walls are far", "the red boxes are far",
+                      "a blue cylinder is far, while a white wall is near"]
+    use(tools.explore, stops=1)
+    assert picar_tools.load_memory()[-1].endswith(": a red box, a blue cylinder")
 
 
 def test_explore_without_a_target_during_a_search_looks_for_that_target(tools, car, vision):
@@ -1184,10 +1455,211 @@ def test_explore_without_a_target_during_a_search_looks_for_that_target(tools, c
     assert text.startswith("Explored for the red box: at stop 2 it was seen")
 
 
+@pytest.mark.parametrize("floor_top, free, moves_made", [
+    (None, "0.0", [move(-1.0, -30.0, 1.0), move(1.0, 30.0, 1.25)]),   # nose in it: reversed first
+    ([0.85, 0.5], "0.5", [move(1.0, 30.0, 90 / 200 / 0.2)])])   # ahead 0.5 m, to the left: free
+def test_explore_does_not_drive_on_where_the_camera_sees_little_empty_floor(tools, car, vision, floor_top, free,
+                                                                             moves_made):
+    # the sensor did not hear a paper bag that filled the picture: explore drove "on" into it twice
+    # (real car, 2026-11-25)
+    car.range_m = 2.0                                        # the sensor says free
+    vision.floor_top = floor_top if isinstance(floor_top, list) else [floor_top]
+    text = use(tools.explore, stops=2).content
+    assert car.moves == moves_made                           # turned instead
+    assert f"The camera saw only about {free} m of empty floor ahead." in text
+
+
+@pytest.mark.parametrize("range_m, floor_top, step_m", [
+    (0.9, 0.5, 0.35),     # the sensor leaves 0.9 m: 0.35 m, keeping 0.55 m for a turn (twin, 2026-11-28)
+    (2.0, 0.7, 0.35),     # the camera sees less: 0.9 m of empty floor (the twin's floor table)
+    (2.0, "", 0.5)])      # the camera question got no answer: the sensor alone
+def test_explore_drives_on_as_far_as_the_sensor_and_the_camera_leave_room(tools, car, vision, range_m,
+                                                                          floor_top, step_m):
+    car.range_m = range_m
+    vision.floor_top = [floor_top]
+    text = use(tools.explore, stops=2).content
+    assert car.moves == [move(1.0, 0.0, pytest.approx(step_m / 0.2, abs=0.05))]
+    assert f"Then drove on {step_m:.2g} m." in text
+
+
+def test_every_move_updates_where_the_car_thinks_it_is(tools):
+    use(tools.drive, distance_m=0.5)
+    assert tools.task.pose == pytest.approx((0.5, 0.0, 0.0))
+    use(tools.turn, angle_deg=90)   # a quarter circle of the twin's 0.29 m radius
+    radius = 1 / math.radians(200)
+    assert tools.task.pose == pytest.approx((0.5 + radius, radius, 90.0))
+    tools.new_task("next")
+    assert tools.task.pose == (0.0, 0.0, 0.0)
+
+
+def unasked():
+    raise AssertionError("the camera was asked which side is freer")
+
+
+@pytest.mark.parametrize("pose, visited, step, freer, way", [
+    # the way ahead is free and new: drive on, without asking which side is freer
+    ((0.0, 0.0, 0.0), [(0.0, 0.0)], 0.5, unasked, ("drive", "", "")),
+    # free, but it leads back along where it has been: turn towards somewhere new
+    ((0.0, 0.5, 180.0), [(-1.0, 0.5), (0.0, 0.5)], 0.5, unasked,
+     ("turn", "left", "The way ahead was free but leads back to where it has been")),
+    # not free; the camera says left, but left leads back: right
+    ((0.0, 0.573, 180.0), [(0.0, 0.0), (0.287, 0.287), (0.0, 0.573)], 0.0, lambda: "left",
+     ("turn", "right", "The way ahead was not free and the left side looked freer, but it leads back to where "
+                       "it has been")),
+    # not free, the camera cannot tell: the side away from where it has been
+    ((0.0, 0.573, 180.0), [(0.0, 0.0), (0.287, 0.287), (0.0, 0.573)], 0.0, lambda: "",
+     ("turn", "right", "The way ahead was not free and it was not clear which side was freer, and the right side "
+                       "leads away from where it has been")),
+    # not free, the camera cannot tell, both sides new: left, as before
+    ((0.0, 0.0, 0.0), [(0.0, 0.0)], 0.0, lambda: "",
+     ("turn", "left", "The way ahead was not free and it was not clear which side was freer")),
+    # the camera's side leads somewhere new: it counts
+    ((0.0, 0.0, 0.0), [(0.0, 0.0)], 0.0, lambda: "right",
+     ("turn", "right", "The way ahead was not free and the right side looked freer")),
+])
+def test_explore_chooses_its_way_away_from_where_it_has_been(pose, visited, step, freer, way):
+    assert picar_tools.choose_way(pose, visited, step, freer, 200) == way
+
+
+def test_explore_does_not_turn_back_to_where_it_started(tools, car, vision):
+    # in the twin it turned ~270 degrees in a cramped spot and drove back past the start (2026-11-28)
+    car.range_m = 0.6                            # never free ahead: it turns at every stop
+    text = use(tools.explore, stops=4).content
+    forward = [m["steering_deg"] for m in car.moves if m["speed"] > 0]
+    assert forward == [30.0, 30.0, -30.0]        # left, left, then not back: right
+    assert "the right side leads away from where it has been" in text
+
+
+def test_from_the_second_stop_in_a_row_with_no_way_ahead_the_turn_backs_out_first(tools, car, vision):
+    # in the corner by the door the real car turned right three times, each time deeper in (2026-11-29)
+    car.range_m = 0.6
+    text = use(tools.explore, stops=3).content
+    assert car.moves == [move(1.0, 30.0, 2.25),                          # the first: forward, as before
+                         move(-1.0, -30.0, 1.0), move(1.0, 30.0, 1.25)]  # the second: 0.2 m out first
+    assert "there was no way ahead at the stop before either, so it turned 90 degrees left, reversing first." in text
+
+
+def test_explore_turns_where_less_than_0_2_m_would_be_left_to_drive(tools, car, vision):
+    car.range_m = 0.7
+    use(tools.explore, stops=2)
+    assert car.moves == [move(1.0, 30.0, 2.25)]
+
+
+@pytest.mark.parametrize("range_m, asked", [(0.6, 2), (2.0, 1)])
+def test_explore_asks_about_the_floor_once_per_picture(tools, car, vision, range_m, asked):
+    # blocked: explore asks about the side it turns to, the turn about the floor ahead; free: explore asks
+    # about the floor ahead, and its drive uses that answer
+    car.range_m = range_m
+    use(tools.explore, stops=2)
+    assert vision.questions.count(picar_tools.FLOOR) == asked
+
+
+@pytest.mark.parametrize("floor_top, steering, backed, said", [
+    ([0.5], 30.0, False, "so it turned 90 degrees left."),                     # room to the left: as chosen
+    ([0.85, 0.5], -30.0, False,                                                # tight to the left: right
+     "but the camera saw only about 0.5 m of empty floor to the left, so it turned 90 degrees right."),
+    ([0.85], 30.0, True, "the camera saw little empty floor on either side, so it turned 90 degrees left, "
+                         "reversing first.")])
+def test_explore_checks_the_floor_on_the_side_it_turns_to(tools, car, vision, floor_top, steering, backed, said):
+    # a left turn from 0.75 m before a wall swept to 1 cm of the twin's blue cylinder (2026-11-29)
+    car.range_m = 0.6                                        # blocked ahead; both sides look alike: left
+    vision.floor_top = floor_top
+    text = use(tools.explore, stops=2).content
+    assert car.moves[-1]["steering_deg"] == steering and (car.moves[0]["speed"] < 0) == backed
+    assert said in text
+
+
+def test_explore_backs_out_once_when_a_turn_gets_stuck(tools, car, vision, monkeypatch):
+    monkeypatch.setattr(moves, "picture_change", lambda before, after: 5.0)   # moved, but hardly turned
+    car.range_m = 0.6                                        # the sensor says blocked: it turns
+    text = use(tools.explore, stops=2).content
+    assert car.moves == [move(1.0, 30.0, 2.25), move(-1.0, 0.0, 1.0)]
+    assert "The turn was blocked by something the distance sensor does not hear, so it backed up 0.2 m." in text
+    assert "Stop 2:" in text and "stopped exploring early" not in text
+
+
+def test_explore_ends_when_a_turn_that_reversed_first_still_gets_stuck(tools, car, vision, monkeypatch):
+    monkeypatch.setattr(moves, "picture_change", lambda before, after: 5.0)
+    car.range_m = 0.6
+    vision.floor_top = [None]                                # nose in something: the turn reverses first
+    text = use(tools.explore, stops=3).content
+    assert car.moves == [move(-1.0, -30.0, 1.0), move(1.0, 30.0, 1.25)]   # no more reversing
+    assert "It stopped exploring early:" in text and "before you turn again" in text
+
+
 def test_explore_looks_from_at_most_8_stops(tools, car, vision):
     car.range_m = 2.0
     use(tools.explore, stops=20)
     assert len(car.moves) == 7
+
+
+# ---------- explore: the report ----------
+
+def report_files(tmp_path):
+    return sorted((tmp_path / "reports").glob("*_explore.html"))
+
+
+def test_explore_writes_a_report_with_every_stop_and_its_pictures(tools, car, vision, tmp_path):
+    car.range_m = 2.0
+    vision.answers = ["a white door, near", "a green wall, near", "a brown bag, far"]
+    tools.new_task("drive around and tell me what you see")
+    text = use(tools.explore, stops=2).content
+    [report] = report_files(tmp_path)
+    page = report.read_text()
+    assert f"A report with the pictures is saved as {report}." in text
+    assert page.count("<h2>Stop ") == 2 and page.count("<img ") == 6
+    assert page.index("to the left") < page.index("ahead</b>") < page.index("to the right")   # as the car sees
+    assert "a white door, near" in page and "Where it started." in page
+    assert "Then drove on 0.5 m." in page             # how it got to stop 2
+    assert "distance sensor: 2.00 m ahead" in page
+    assert "drive around and tell me what you see" in page
+    assert "<li>a white door</li>" in page            # the things seen
+
+
+def test_the_ais_answer_goes_into_the_report(tools, tmp_path):
+    tools.new_task("drive around")
+    use(tools.explore, stops=1)
+    tools.new_task.finish("DONE. I saw a white door and a green wall.")
+    page = report_files(tmp_path)[0].read_text()
+    assert "I saw a white door and a green wall." in page and "DONE" not in page
+
+
+def test_the_next_tasks_answer_does_not_go_into_an_old_report(tools, tmp_path):
+    tools.new_task("drive around")
+    use(tools.explore, stops=1)
+    tools.new_task("drive to the red box")
+    tools.new_task.finish("DONE. Reached the red box.")
+    assert "Reached the red box" not in report_files(tmp_path)[0].read_text()
+
+
+def test_the_index_lists_every_report_newest_first(tools, car, vision, tmp_path):
+    vision.answers = ["a red box is near"] * 3 + ["a blue cylinder is far"] * 3
+    tools.new_task("drive around")
+    use(tools.explore, stops=1)
+    tools.new_task.finish("DONE. Saw a red box.")
+    car.clock.now += 60
+    tools.new_task("explore the room")
+    use(tools.explore, stops=1)
+    first, second = report_files(tmp_path)
+    index = (tmp_path / "reports" / "index.html").read_text()
+    assert index.index(f'href="{second.name}"') < index.index(f'href="{first.name}"')   # newest first
+    assert "explore the room" in index and "Saw a red box." in index and "seen: a red box" in index
+    assert "1 stop</p>" in index and "1 stops" not in index
+
+
+def test_no_report_when_switched_off_or_while_searching(car, vision, tmp_path, monkeypatch):
+    monkeypatch.setenv("PICAR_REPORTS", "0")
+    assert "report" not in use(make_tools(car, vision).explore, stops=1).content
+    monkeypatch.setenv("PICAR_REPORTS", str(tmp_path / "reports"))
+    use(make_tools(car, vision).explore, stops=1, target="red ball")
+    assert report_files(tmp_path) == []
+
+
+def test_a_report_that_cannot_be_written_does_not_stop_exploring(car, vision, tmp_path, monkeypatch):
+    (tmp_path / "a-file").write_text("")
+    monkeypatch.setenv("PICAR_REPORTS", str(tmp_path / "a-file"))   # a file, not a folder
+    text = use(make_tools(car, vision).explore, stops=1).content
+    assert text.startswith("Explored from 1 stops") and "report" not in text
 
 
 # ---------- approach ----------

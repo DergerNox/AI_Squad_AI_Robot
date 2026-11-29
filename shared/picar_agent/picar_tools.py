@@ -16,7 +16,8 @@ so the SafetyGate still checks every move the AI makes. Questions about pictures
 The car's own sensors and camera have the last word: reached only counts a target when
 the safety system has stopped the car in front of it, or approach has seen it right in
 front with the camera; drive and turn do not move the car while the camera sends no new
-pictures.
+pictures, and do not drive forward into what the camera sees right in front (the distance sensor
+does not hear soft things).
 
 The parts the tools are made of:
   task_state.py    what the tools know about the task (TaskState)
@@ -44,12 +45,15 @@ from approach import (APPROACH_CLOSE_M, APPROACH_MAX_STEPS, LOOK_DOWN_DEG,  # no
 from camera import CAMERA_DOWN, CameraDown
 from car_client import CarClient, clamp
 from car_config import load_car, metres
+from explore_report import ExploreReport
 from eyes import Eyes
-from moves import ESTOP, MIN_MOVE_M, NO_ECHO, NOT_MOVING, TURN_STUCK, Moves, finished
+from odometry import ahead_probe, novelty, turn_probe
+from moves import (CHECK_MOVED_M, ESTOP, MIN_MOVE_M, NO_ECHO, NO_FLOOR, NOT_MOVING, TURN_STUCK_MARK, Moves,
+                   finished)
 from picture_log import PictureLog
-from picture_math import both, cut_out, floor_distance  # noqa: F401 (the tests)
-from questions import (CLOSE_UP, DESCRIBE, FREER, IN_FRONT, LOCATE, NAME_CROP, NAME_IT,  # noqa: F401
-                       SAME, boxes_in, names_target, no_target, says_no)
+from picture_math import both, cut_out, floor_distance  # noqa: F401 (floor_distance: the tests too)
+from questions import (CLOSE_UP, DESCRIBE, FLOOR, FREER, IN_FRONT, LOCATE, NAME_CROP,  # noqa: F401
+                       NAME_IT, SAME, boxes_in, names_target, no_target, says_no, word_forms)
 from task_state import BACK_UP_M, TaskState
 
 # Next to agent.py, from whichever folder the agent is started
@@ -59,30 +63,163 @@ DESCRIBE_PANS = ((0, "ahead"), (45, "to the left"), (-45, "to the right"))
 # on where the distance sensor sees the way free, else turns left; it never reverses.
 EXPLORE_STEPS = 4         # stops when the user does not say
 EXPLORE_MAX_STOPS = 8
-EXPLORE_STEP_M = 0.5      # how far it drives on between stops
-EXPLORE_FREE_M = 1.0      # ... when the sensor sees at least this much free (step + stop + margin)
+EXPLORE_STEP_M = 0.5      # how far it drives on between stops, at most
+# ... keeping this much free in front (sensor and camera): room for a forward 90 degree turn after it.
+# A fixed 0.5 m step that needed 1 m free turned with 0.8-0.95 m free ahead and stayed away from the
+# room's edges (twin, 2026-11-28).
+EXPLORE_KEEP_M = 0.55
+EXPLORE_MIN_STEP_M = 0.2  # a shorter way on: it turns instead
+# Where it has been (its own odometry, at every stop): a turn or a drive whose way leads within
+# EXPLORE_VISITED_M of a stop, EXPLORE_PROBE_M past its end, leads back. With stand-ins in the twin
+# it turned ~270 degrees in a cramped spot and then drove back past where it started (2026-11-28).
+EXPLORE_PROBE_M = 0.6
+EXPLORE_VISITED_M = 0.6   # two turns of 90 the same way end ~0.57 m beside the old path: that is back
+EXPLORE_TIE_M = 0.15      # the two sides lead this much apart from where it has been, or it is a tie
+# A 90 degree turn sweeps forward and to its side: less empty floor than this in that side's picture,
+# and it turns the other way (or backs out first if both are tight). In the twin a left turn from
+# 0.75 m before a wall swept to 1 cm of the blue cylinder (2026-11-29).
+EXPLORE_SIDE_M = 0.6
+# From this many stops in a row with no way ahead, a turn backs out first: forward turns only went deeper
+# into the corner by the door (real car, 2026-11-29: three right turns, from the door to the cables)
+EXPLORE_CORNER_STOPS = 2
+
+
+def choose_way(pose, visited, step, freer, turn_deg_per_m):
+    """Where explore goes from a stop: ("drive", "", "") on ahead, or ("turn", side, why).
+    pose: its odometry; visited: where it stopped; step: how far the way ahead is free to drive (0:
+    not free); freer(): asks the camera which side has more free floor ("left", "right" or "")."""
+    away = {side: novelty(turn_probe(pose, angle, turn_deg_per_m, EXPLORE_PROBE_M), visited)
+            for side, angle in (("left", EXPLORE_TURN_DEG), ("right", -EXPLORE_TURN_DEG))}
+    newest = max(away, key=away.get)
+    if step:
+        ahead = novelty(ahead_probe(pose, step + EXPLORE_PROBE_M), visited)
+        if not ahead < EXPLORE_VISITED_M <= away[newest]:
+            return "drive", "", ""
+        return "turn", newest, "The way ahead was free but leads back to where it has been"
+    side = freer()
+    other = {"left": "right", "right": "left"}.get(side, "")
+    if side and away[side] < EXPLORE_VISITED_M <= away[other]:
+        why = f"the {side} side looked freer, but it leads back to where it has been"
+        side = other
+    elif side:
+        why = f"the {side} side looked freer"
+    elif abs(away["left"] - away["right"]) >= EXPLORE_TIE_M:
+        side = newest
+        why = f"it was not clear which side was freer, and the {side} side leads away from where it has been"
+    else:
+        side, why = "left", "it was not clear which side was freer"
+    return "turn", side, f"The way ahead was not free and {why}"
 EXPLORE_TURN_DEG = 90     # else it turns this far, towards the side with more free floor (left if unsure)
+FLOOR_MIDDLE = (0.4, 0.6)  # a box of empty floor must reach across this part of the picture's width
 DESCRIBE_LIMIT = 200      # characters of a description (they are one short sentence)
 SEEN_LIMIT = 300          # characters of the fact explore saves for later tasks
 # Where a description's things end: "a white bed with a beige sheet is far, while a blue box ..."
+# Where a thing's name ends and the rest of its clause starts: "a distant gray wall stretches across the
+# background" (the real model on the twin, 2026-11-28)
+# Not "line" or "can": nouns more often than verbs ("a faint white line", "a soda can"; real car, 2026-11-29)
 THING_ENDS = re.compile(r"\s(?:is|are|lies|lie|sits|sit|rests|rest|stands|stand|hangs|hang|dominates|"
-                        r"dominate|appears|appear|covers|cover)\b")
+                        r"dominate|appears|appear|covers|cover|consists|consist|stretches|stretch|occupies|"
+                        r"occupy|extends|extend|casts|cast|casting|fills|fill|leans|lean|runs|run|"
+                        r"seems|seem|looks|look|takes|take|lying|sitting|standing|resting|leaning|hanging|"
+                        r"placed|located|positioned|visible|suggesting|being|curves|curve|winds|wind|winding|"
+                        r"closer|farther|further|nearer)\b")
+# Not a thing but the rest of a clause: "... are grey and beige, respectively, and are farther away"
+CLAUSE_WORDS = {"is", "are", "was", "were", "and", "while", "which", "that", "it", "they", "there", "both"}
+ARTICLES = ("a", "an", "the", "some")
+WHERE_WORDS = (r"(?:near|far|close|nearby|far away|far above|far below|above|below|mid-ground|midground|"
+               r"in the (?:background|foreground|distance)|(?:near|on|close to) the(?: \w+)? floor)")
+# Where a new thing starts: also at a comma before an article ("a black plastic bowl ..., a patterned
+# white bucket ..."), but not at "a black, lumpy object"
+THING_SPLIT = (r",?\s+while\s+|;\s*|,\s+and\s+|,\s+with\s+|\.\s+|,\s+(?=(?:" + "|".join(ARTICLES)
+               + r")\s)")
 
 
 def main_things(description):
     """The things a description names: "a white bed with a beige sheet is far, while a blue box
     and black clothes are near" -> ["a white bed with a beige sheet", "a blue box and black clothes"]."""
     things = []
-    for part in re.split(r",?\s+while\s+|;\s*|,\s+and\s+|,\s+with\s+", description):
-        thing = THING_ENDS.split(part, maxsplit=1)[0].strip(" .,")
-        thing = re.sub(r",?\s+(?:near|far|close|nearby)$", "", thing)
-        if thing and thing not in ("nothing clear",):
+    # sentences too: the university's qwen3.5:9b wrote "a white bed frame is far. a white sheet is far."
+    for part in re.split(THING_SPLIT, description):
+        part = re.sub(r"^(?:a\s+)?close-up\s+of\s+|^the\s+image\s+shows\s+|^there\s+(?:is|are)\s+", "",
+                      part.strip(), flags=re.I)
+        # where the name ends: the first clause word after a real word ("a standing lamp is far")
+        cut = next((match.start() for match in THING_ENDS.finditer(part)
+                    if any(word not in ARTICLES for word in part[:match.start()].lower().split())), len(part))
+        thing = part[:cut].strip(" .,")
+        thing = re.sub(r",\s*(?:likely|probably|possibly|perhaps|both|also|slightly)\b.*$", "", thing)
+        thing = re.sub(rf"(?:,?\s+{WHERE_WORDS})+$", "", thing).strip(" .,")
+        words = thing.lower().split()
+        if (thing and thing not in ("nothing clear",) and words[0] not in CLAUSE_WORDS
+                and any(word not in ARTICLES for word in words)):
             things.append(thing)
     return things
 
 
+# Not worth listing as a thing seen: the room itself, and what the model could only call an object
+# ("the floor", "a dark, textured object" in the real car's explore descriptions, 2026-11-25; "a dark
+# brown shadow", "the background" from the real model in the twin, 2026-11-28)
+PLAIN_WORDS = {"floor", "ground", "wall", "walls", "ceiling", "object", "objects", "thing", "things", "item",
+               "items", "surface", "shape", "shadow", "shadows", "background", "baseboard", "scene", "sky",
+               "area", "room", "space", "distance", "tones", "colours", "colors", "line", "lines", "edge",
+               "edges", "crease", "corner", "variation", "variations"}
+# One kind of thing under different names: "a white cord" and "a white cable" (real car, 2026-11-29)
+SAME_KIND = {"cord": "cable", "cords": "cable", "wire": "cable", "wires": "cable", "cables": "cable"}
+
+
+def worth_listing(thing):
+    """False for "the floor", "the wall behind it" or "a dark brown object"; True for "a white cabinet
+    with a dark knob". The thing's own word is the last one before what tells where it is."""
+    head = re.split(r"\s+(?:with|on|in|of|from|behind|above|below|under|beside|near|across|against|at|far|"
+                    r"close|next|in front)\b", thing.lower())[0]
+    words = re.findall(r"[a-z]+", head)
+    return bool(words) and words[-1] not in PLAIN_WORDS
+
+
+def listable(thing):
+    """The thing as listed among the things seen, "" if it is not worth it: each part of "X and Y" on
+    its own ("a white radiator and a green wall" -> "a white radiator"; real car, 2026-11-25)."""
+    # only where a new thing starts: not between colours ("a yellow and blue object" -> "a yellow")
+    parts = re.split(r"\s+and\s+(?=(?:a|an|the|some)\s)", thing)
+    return " and ".join(part for part in parts if worth_listing(part))
+
+
+def thing_key(thing):
+    """The same for "a red box", "the red boxes" and "red box": articles left out, words singular; also for
+    "a tangle of white wires" and "a white cord" (SAME_KIND; "a tangle of", "a pile of", "single" left out)."""
+    thing = re.sub(r"^(?:(?:a|an|the)\s+)?(?:tangle|pile|pair|set|bunch|heap|stack|coil)\s+of\s+", "", thing.lower())
+    words = (SAME_KIND.get(word, word) for word in re.findall(r"[a-z]+", thing) if word not in ARTICLES + ("single",))
+    return " ".join(min(word_forms(word), key=len) for word in words)
+
+
+def things_seen(descriptions):
+    """The things the descriptions name, each once and worth listing: "a white door" and "a white door
+    with a silver handle" are one thing, listed with its details (real car, 2026-11-29)."""
+    things = []
+    head = lambda thing: thing_key(re.split(r"\s+with\s+", thing, maxsplit=1)[0])   # noqa: E731
+    # "a blue folder and a black box" are two things (real car, 2026-11-29); "a tan blanket and grey
+    # sandals" stays one (no article after "and": it may be colours, "a yellow and blue object")
+    for description in descriptions:
+        parts = (part for thing in main_things(description)
+                 for part in re.split(r"\s+and\s+(?=(?:a|an|the|some)\s)", thing))
+        for thing in (part if worth_listing(part) else "" for part in parts):
+            same = next((i for i, seen in enumerate(things) if head(seen) == head(thing)), None) if thing else -1
+            if same is None:
+                things.append(thing)
+            elif same >= 0 and " with " in thing and " with " not in things[same]:
+                things[same] = thing
+    return things
+
+
+# From the turn that many in a row without looking, the AI is told to look instead: on the real car it
+# turned 30 degrees about 25 times in a row, judging every picture itself, for 85 s (2026-11-25)
+TURNS_BEFORE_NUDGE = 3
+TURN_NUDGE = (" You have turned {n} times in a row without looking around: turning in small steps is slow. "
+              "Call look_around (it looks left, ahead and right without moving the car){search}, or explore "
+              "(it drives around and looks at every stop).")
+
+
 # What ends exploring early: the car cannot or should not move on
-EXPLORE_ENDS = (ESTOP, NOT_MOVING.split(":")[0], TURN_STUCK.split(":")[0].strip(), NO_ECHO.split(":")[0],
+EXPLORE_ENDS = (ESTOP, NOT_MOVING.split(":")[0], TURN_STUCK_MARK, NO_ECHO.split(":")[0],
                 CAMERA_DOWN, "picar_base did not answer")
 
 
@@ -112,7 +249,7 @@ def save_memory(memory, path=None):
 
 
 def make_picar_tools(connector: ROS2Connector, vision=None, car=None, clock=None, memory_file=None,
-                     picture_log=None):
+                     picture_log=None, report=None):
     """Create the tools. They share one car client, which remembers where the camera points.
 
     vision: the chat model, used for short questions about pictures.
@@ -120,7 +257,9 @@ def make_picar_tools(connector: ROS2Connector, vision=None, car=None, clock=None
     clock: the time module (the default), or a stand-in for it in the tests.
     memory_file: where remember keeps its facts; None: MEMORY_FILE, next to agent.py.
     picture_log: where the run's pictures are kept (picture_log.PictureLog); None: as .env says.
-    Returns the tools, the function that starts a new task (with its text), and the remembered facts.
+    report: where explore writes what it saw (explore_report.ExploreReport); None: as .env says.
+    Returns the tools, the function that starts a new task (with its text; start_task.finish(answer)
+    hands it the AI's last answer), and the remembered facts.
     """
     car = car or load_car()
     client = CarClient(connector, car, clock or time)
@@ -128,6 +267,8 @@ def make_picar_tools(connector: ROS2Connector, vision=None, car=None, clock=None
     memory_file = memory_file or MEMORY_FILE
     memory = load_memory(memory_file)   # facts kept between tasks and restarts
     pictures = picture_log or PictureLog.from_env()
+    report = report or ExploreReport.from_env()
+    task_text = {"now": ""}   # what the user asked, for the report
     eyes = Eyes(vision, task, pictures)
     moves = Moves(client, car, task, eyes, pictures)
     move, drove, picture_before, picture_with_notes = (
@@ -137,7 +278,14 @@ def make_picar_tools(connector: ROS2Connector, vision=None, car=None, clock=None
     def start_task(text=""):
         task.new_task()
         pictures.start(text)
+        report.forget()
+        task_text["now"] = text
+
+    def finish_task(answer):
+        """The AI's answer at the end of the task: into the report explore wrote, if it wrote one."""
+        report.add_summary(answer)
     start_task.task = task   # what the tools know about the task, for the tests
+    start_task.finish = finish_task
 
     # The descriptions of look and drive hold the car's limits, so they are made here
     pan, tilt = car.max_pan_deg, car.max_tilt_deg
@@ -148,6 +296,7 @@ pan_deg: -{pan:.0f} to {pan:.0f}, positive turns the camera left.
 tilt_deg: -{tilt:.0f} to {tilt:.0f}, positive looks up.
 pan_deg 0 and tilt_deg 0 look straight ahead.""")
     def look(pan_deg: float = 0.0, tilt_deg: float = 0.0):
+        task.turns = 0
         client.point_camera(pan_deg, tilt_deg)
         pan, tilt = client.pan, client.tilt
         text = f"Picture with the camera at pan {pan:.0f}, tilt {tilt:.0f}."
@@ -170,6 +319,25 @@ pan_deg 0 and tilt_deg 0 look straight ahead.""")
         client.point_camera(0, 0)
         return seen
 
+    def free_floor_m(picture, label):
+        """How far the floor straight ahead is empty, by the camera: the model's box of the empty floor,
+        its top edge through the floor table; 0 if it sees no empty floor; None if the model did not
+        answer (then the distance sensor alone guards the way)."""
+        answer = ask_about(picture, FLOOR, label, limit=600, echo=False)
+        if not answer:
+            return None
+        # Only floor across the middle of the picture counts: the car drives there. With a fluffy slipper
+        # right in front of the lens the model boxed a corner of floor at the far right (real pictures,
+        # 2026-11-25).
+        boxes = [b for b in boxes_in(answer) if b[1] <= FLOOR_MIDDLE[0] and b[3] >= FLOOR_MIDDLE[1]]
+        if not boxes:
+            print(f"\n[{label}: no empty floor]")
+            return 0.0
+        _, _, top, _, _ = max(boxes, key=lambda b: (b[3] - b[1]) * (b[4] - b[2]))
+        free = floor_distance(car.floor, top)
+        print(f"\n[{label}: empty floor up to {top:.0%} of the picture, about {free:.2f} m]")
+        return free
+
     def freer_side(left, right, label):
         """"left" or "right": the side whose picture has more free floor, asked in both orders;
         "" if the two answers do not agree."""
@@ -190,6 +358,7 @@ pan_deg 0 and tilt_deg 0 look straight ahead.""")
 
         target: what you are looking for, for example "blue cylinder".
         """
+        task.turns = 0
         target = target.strip().lower()
         if no_target(target):
             seen = "; ".join(f"{side}: {words}" for side, words, _ in describe_around())
@@ -252,10 +421,27 @@ pan_deg 0 and tilt_deg 0 look straight ahead.""")
 distance_m: metres to drive, positive forward, negative backward, at most {metres(car.max_drive_m)} per call.
 steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positive steers left.""")
     def drive(distance_m: float, steering_deg: float = 0.0):
+        return drive_car(distance_m, steering_deg)
+
+    def drive_car(distance_m, steering_deg=0.0, floor_m=None):
+        """drive's work. floor_m: how far the camera saw empty floor ahead, if that was just asked."""
         distance = clamp(distance_m, -car.max_drive_m, car.max_drive_m)
         steering = clamp(steering_deg, -car.max_steering_deg, car.max_steering_deg)
         client.require_camera()
         before = picture_before(distance)
+        short = ""
+        if distance >= CHECK_MOVED_M and before is not None:
+            # The camera guards the way too: the distance sensor does not hear soft things, so a forward
+            # drive stops the safety stop's distance short of what the camera sees standing on the floor
+            if floor_m is None:
+                floor_m = free_floor_m(before, "drive, free floor ahead")
+            room = None if floor_m is None else floor_m - car.stop_distance_m
+            if room is not None and room < MIN_MOVE_M:
+                return picture_with_notes(NO_FLOOR.format(back=BACK_UP_M, neg=-BACK_UP_M))
+            if room is not None and room < distance:
+                short = (f" The camera saw empty floor for only about {floor_m:.1f} m ahead, so the car drove"
+                         f" at most {room:.2f} m.")
+                distance = room
         driven, stop, blocked = move(distance, steering)
         if blocked and abs(driven) < MIN_MOVE_M:
             text = (f"Did not move: something is {task.blocked_m:.2f} m in front of the bumper,"
@@ -263,7 +449,7 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
             if task.tries > 1:
                 text += f" You have tried {task.tries} times."
         else:
-            text = drove(driven, steering, stop)
+            text = drove(driven, steering, stop) + short
         if abs(distance_m) > car.max_drive_m:
             text += f" {metres(car.max_drive_m)} m is the most per call."
         return picture_with_notes(text, before if finished(driven, stop) else None)
@@ -273,9 +459,21 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
         """Turn the car by an angle, then take a picture straight ahead.
 
         angle_deg: -120 to 120, positive turns left, negative turns right. The car drives
-        forward at full steering while it turns, so it also moves forward and to that side.
+        forward at full steering while it turns, so it also moves forward and to that side
+        (when the camera sees something right in front, it first reverses a little).
         To face something you saw with the camera at pan P, call turn with angle_deg P.
         """
+        text, picture, _ = turn_car(angle_deg)
+        task.turns += 1
+        if task.turns >= TURNS_BEFORE_NUDGE:
+            searching = task.target_now()
+            search = f" for the {searching}" if searching and searching not in task.reached else ""
+            text += TURN_NUDGE.format(n=task.turns, search=search)
+        return text, picture
+
+    def turn_car(angle_deg, floor_m=None):
+        """turn's work: its text, the picture and how far it reversed before turning forward (metres).
+        floor_m: as drive_car's."""
         # The AI picks the angle; this turns it into a drive at full steering, forward: nothing
         # sees behind the car (until 2026-11-17 big turns went half forward, half reversing).
         angle = clamp(angle_deg, -120.0, 120.0)
@@ -283,28 +481,57 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
         steering = math.copysign(car.max_steering_deg, angle)
         client.require_camera()
         before = picture_before(distance)
-        driven, stop, blocked = move(distance, steering)
-        rest = distance - abs(driven)
-        if blocked and rest >= MIN_MOVE_M and stop != ESTOP:
+        backed, first = 0.0, ""
+        # Not right after backing up (reached and the stuck notes say "back up, then turn"): reversing
+        # twice in a row bumped into things behind the car (2026-11-17). The safety stop still guards the
+        # front, and the stuck check notices something soft.
+        just_backed = task.last_move_m <= -(BACK_UP_M - MIN_MOVE_M)
+        if before is not None and not just_backed:
+            if floor_m is None:
+                floor_m = free_floor_m(before, "turn, free floor ahead")
+            if floor_m == 0.0:
+                # The nose is in something the distance sensor does not hear (on the real car a plastic
+                # bag, 2026-11-25): get out first. Reversing with the steering the other way turns the
+                # car the same way. All the reversing of one turn stays within BACK_UP_M.
+                back, stop, _ = move(-min(distance, BACK_UP_M), -steering)
+                backed = abs(back)
+                first = ("The camera saw no empty floor in front of the car (something the distance sensor does "
+                         f"not hear), so it first reversed {backed:.2f} m with the steering the other way, which "
+                         "turns the car the same way.")
+                if stop:   # the emergency stop, picar_base did not answer, ...
+                    return picture_with_notes(f"{first} {stop}") + (backed,)
+                before = picture_before(distance - backed)
+        rest = distance - backed
+        if rest < MIN_MOVE_M:   # it turned all the way while reversing
+            turned = math.copysign(backed * car.turn_deg_per_m, angle)
+            return picture_with_notes(f"{first} The heading changed about {turned:+.0f} degrees (positive = "
+                                      "left).") + (backed,)
+        range_before = client.range_ahead()   # for the stuck check: did the sensor see the turn?
+        driven, stop, blocked = move(rest, steering)
+        left, may_reverse = rest - abs(driven), BACK_UP_M - backed
+        if blocked and left >= MIN_MOVE_M and may_reverse >= MIN_MOVE_M and stop != ESTOP:
             # Reversing with the steering the other way turns the same way; not far, as
             # nothing sees behind the car
-            back, stop, _ = move(-min(rest, BACK_UP_M), -steering)
-            turned = math.copysign((abs(driven) + abs(back)) * car.turn_deg_per_m, angle)
-            how = ("Blocked in front, so I turned the rest while reversing." if rest <= BACK_UP_M else
+            back, stop, _ = move(-min(left, may_reverse), -steering)
+            turned = math.copysign((backed + abs(driven) + abs(back)) * car.turn_deg_per_m, angle)
+            how = ("Blocked in front, so I turned the rest while reversing." if left <= may_reverse else
                    f"Blocked in front, so I turned a little more while reversing ({BACK_UP_M:g} m: "
                    "nothing sees behind the car).")
-            text = (f"{how} The heading changed about {turned:+.0f} degrees (positive = left)."
+            text = (f"{first} {how} The heading changed about {turned:+.0f} degrees (positive = left)."
                     f" {stop}").strip()
-        else:
-            text = drove(driven, steering, stop)
-            return picture_with_notes(text, before if finished(driven, stop) else None,
-                                      turn_deg=math.copysign(abs(driven) * car.turn_deg_per_m, angle))
-        return picture_with_notes(text)
+            return picture_with_notes(text) + (backed,)
+        text = drove(driven, steering, stop)
+        if backed:
+            turned = math.copysign((backed + abs(driven)) * car.turn_deg_per_m, angle)
+            text = f"{first} Then: {text} In all the heading changed about {turned:+.0f} degrees."
+        return picture_with_notes(text, before if finished(driven, stop) else None,
+                                  turn_deg=math.copysign(abs(driven) * car.turn_deg_per_m, angle),
+                                  range_before=range_before) + (backed,)
 
     @tool(response_format="content_and_artifact")
     def explore(stops: int = EXPLORE_STEPS, target: str = ""):
         """Drive around and see what is there. At each stop the camera looks ahead, to the left
-        and to the right; between stops the car drives on about 0.5 m where the way ahead is free,
+        and to the right; between stops the car drives on up to 0.5 m where the way ahead is free,
         or turns 90 degrees towards the freer side where it is not. You get what the camera saw at
         every stop. With a target, it looks for that target at every stop instead, and stops as
         soon as it sees it.
@@ -312,6 +539,7 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
         stops: how many places to look from, 1 to 8 (4 if the user did not say).
         target: what to look for, for example "red ball"; "" to just see what is there.
         """
+        task.turns = 0
         stops = int(clamp(stops, 1, EXPLORE_MAX_STOPS))
         target = target.strip().lower()
         if no_target(target):
@@ -324,7 +552,12 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
             return (f"You already reached the {target}. Do not look for it again: look for the next"
                     f" target.{task.status_note()}", client.take_picture())
         notes, ended = [], ""
+        visits = []   # every stop, for the report: how the car got there, readings, the pictures
+        visited = []  # where it stopped, by its own odometry
+        blocked = 0   # stops in a row with no way ahead
+        started = datetime.fromtimestamp((clock or time).time())
         for n in range(1, stops + 1):
+            visited.append(task.pose[:2])
             if target:   # looking for the target here
                 task.searched = target
                 shots, found = search_here(target, f"explore, stop {n}, ")
@@ -339,22 +572,46 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
                 notes.append(f"Stop {n}: not seen.")
             else:
                 seen = describe_around(f"explore, stop {n}, ")
+                since = max((i for i, note in enumerate(notes) if note.startswith("Stop ")), default=-1) + 1
+                visits.append({"how": " ".join(notes[since:]) or "Where it started.", "seen": seen})
                 notes.append(f"Stop {n}: " + "; ".join(f"{side}: {words}" for side, words, _ in seen) + ".")
+            ahead = client.range_ahead()
+            floor_m = None   # how far the camera sees empty floor ahead (asked only when the sensor says free)
+            step = 0.0       # how far to drive on: what both the sensor and the camera leave free
+            if n < stops and ahead is not None and ahead - EXPLORE_KEEP_M >= EXPLORE_MIN_STEP_M:
+                floor_m = free_floor_m(seen[0][2], f"explore, stop {n}, free floor ahead")
+                room = ahead if floor_m is None else min(ahead, floor_m)   # no answer: the sensor alone
+                step = min(EXPLORE_STEP_M, room - EXPLORE_KEEP_M)
+                step = step if step >= EXPLORE_MIN_STEP_M else 0.0
+            if visits and not target:
+                visits[-1].update(range=ahead, floor=floor_m)
             if n == stops:
                 break
-            ahead = client.range_ahead()
             try:
-                if ahead is not None and ahead >= EXPLORE_FREE_M:
-                    text, _ = drive.func(EXPLORE_STEP_M)
-                    notes.append(f"Then drove on {EXPLORE_STEP_M:g} m.")
+                if not step and floor_m is not None:   # the sensor did not hear it: something soft, or low
+                    notes.append(f"The camera saw only about {floor_m:.1f} m of empty floor ahead.")
+                pictures_now = {side: picture for side, _, picture in seen}
+                way, side, lead = choose_way(
+                    task.pose, visited, step, lambda: freer_side(pictures_now["to the left"], pictures_now["to the right"],
+                                                                 f"explore, stop {n}, which side is freer"),
+                    car.turn_deg_per_m)
+                blocked = 0 if step else blocked + 1
+                if way == "drive":
+                    text, _ = drive_car(step, floor_m=floor_m)
+                    notes.append(f"Then drove on {step:.2g} m.")
                 else:
-                    pictures_now = {side: picture for side, _, picture in seen}
-                    side = freer_side(pictures_now["to the left"], pictures_now["to the right"],
-                                      f"explore, stop {n}, which side is freer")
-                    text, _ = turn.func(EXPLORE_TURN_DEG if side != "right" else -EXPLORE_TURN_DEG)
-                    why = f"the {side} side looked freer" if side else "it was not clear which side was freer"
-                    notes.append(f"The way ahead was not free and {why}, so it turned {EXPLORE_TURN_DEG} degrees "
-                                 f"{side or 'left'}.")
+                    side, lead, turn_floor = check_turn_side(side, lead, pictures_now, floor_m, n)
+                    if blocked >= EXPLORE_CORNER_STOPS and turn_floor != 0.0:
+                        turn_floor = 0.0   # tells the turn to back out first (unless it has just backed up)
+                        lead += "; there was no way ahead at the stop before either"
+                    text, _, backed = turn_car(EXPLORE_TURN_DEG if side == "left" else -EXPLORE_TURN_DEG, turn_floor)
+                    notes.append(f"{lead}, so it turned {EXPLORE_TURN_DEG} degrees {side}"
+                                 + (", reversing first." if backed else "."))
+                    if TURN_STUCK_MARK in text and not backed:
+                        # Pushing against something the sensor does not hear: back out once and go on
+                        text, _ = drive_car(-BACK_UP_M)
+                        notes.append(f"The turn was blocked by something the distance sensor does not hear, so "
+                                     f"it backed up {BACK_UP_M:g} m.")
             except CameraDown as error:
                 text = str(error)
             if any(end in text for end in EXPLORE_ENDS):
@@ -366,24 +623,39 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
             text = (f"Explored from {stopped_at} stops looking for the {target}: not seen. " + " ".join(notes)
                     + ended + f" Finish with DONE and tell the user you could not find the {target}.")
             return text + task.status_note(), client.take_picture()
-        keep_seen(notes)
+        things = keep_seen(notes)
+        path = report.write(task_text["now"], started, visits, things, ended.replace(" It stopped exploring early: ", ""))
+        if path:
+            print(f"\n[explore report: {path}]")
         text = (f"Explored from {stopped_at} stops. What the camera saw: " + " ".join(notes) + ended
-                + " The main things are saved for later tasks. Now answer the user, starting with DONE, with"
+                + " The main things are saved for later tasks."
+                + (f" A report with the pictures is saved as {path}." if path else "")
+                + " Now answer the user, starting with DONE, with"
                 " a short summary of what you saw (the main things and where, not every detail).")
         return text + task.status_note(), client.take_picture()
 
+    def check_turn_side(side, lead, pictures_now, floor_m, n):
+        """The side to turn to, why, and the floor ahead to tell the turn: the camera checks the empty floor
+        on the side the turn sweeps into; tight -> the other side if that has room; both tight -> it backs
+        out first (the turn reverses first when told there is no floor ahead)."""
+        other = "right" if side == "left" else "left"
+        here = free_floor_m(pictures_now[f"to the {side}"], f"explore, stop {n}, free floor to the {side}")
+        if here is None or here >= EXPLORE_SIDE_M:
+            return side, lead, floor_m
+        there = free_floor_m(pictures_now[f"to the {other}"], f"explore, stop {n}, free floor to the {other}")
+        if there is not None and there >= EXPLORE_SIDE_M:
+            return other, (f"{lead}; but the camera saw only about {here:.1f} m of empty floor to the {side}"), floor_m
+        return side, (f"{lead}; the camera saw little empty floor on either side"), 0.0
+
     def keep_seen(notes):
         """Save what exploring saw as one fact for later tasks: the AI was asked to, wrote "I remember
-        ..." in its answer and never called remember (real car, 2026-11-25)."""
-        things = []
-        for note in notes:
-            for description in re.findall(r"(?:ahead|to the left|to the right): ([^;]+?)(?:;|\.$)", note):
-                for thing in main_things(description):
-                    if thing.lower() not in (t.lower() for t in things):
-                        things.append(thing)
+        ..." in its answer and never called remember (real car, 2026-11-25). Returns the things."""
+        things = things_seen(description for note in notes for description in
+                             re.findall(r"(?:ahead|to the left|to the right): ([^;]+?)(?:;|\.$)", note))
         if things:
             day = datetime.fromtimestamp((clock or time).time()).strftime("%Y-%m-%d")
             keep_fact(f"Seen while exploring on {day}: " + ", ".join(things))
+        return things
 
     def keep_fact(fact):
         memory.append(fact[:SEEN_LIMIT])
@@ -398,6 +670,7 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
 
         target: what to drive to, for example "blue cylinder".
         """
+        task.turns = 0
         return Approach(target.strip().lower(), client, car, task, eyes, moves).run()
 
     def forget_first_sightings(target):

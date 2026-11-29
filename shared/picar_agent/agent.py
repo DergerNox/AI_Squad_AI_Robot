@@ -117,6 +117,9 @@ class PicarAgent(BaseAgent):
                 get_logger("agent").error(f"Task stopped: {error}")
                 get_logger("agent").error("Starting a new conversation.")
                 self.state = ReActAgentState(messages=[])
+            messages = self.state["messages"]
+            if messages and isinstance(messages[-1], AIMessage):   # the answer: into explore's report
+                self.new_task.finish(str(messages[-1].content))
             print()
 
     def nudge(self):

@@ -46,6 +46,14 @@ CLOSE_UP = ("The first picture shows a {target} that a small robot car saw earli
 LOCATE = ('Locate the {target} in the image. Output its bounding box in JSON: '
           '[{{"bbox_2d": [x1, y1, x2, y2], "label": "{target}"}}], or [] if there is none.')
 
+# How far the floor ahead is free, as a box whose top edge is where the first thing stands (with the
+# floor table: metres). The distance sensor does not hear soft things: explore drove "on" twice into a
+# paper bag that filled the picture (real car, 2026-11-25). On the explore pictures it caught walls
+# and drawers right in front (0.57-0.69 m free), not small things like a slipper; open floor 1.48 m.
+FLOOR = ('Locate the empty floor in front of the camera: the part of the floor with nothing standing on it, '
+         'from the bottom edge of the image up to the first thing on it. Output its bounding box in JSON: '
+         '[{"bbox_2d": [x1, y1, x2, y2], "label": "empty floor"}], or [] if there is none.')
+
 # Asked about the picture when the safety system has stopped the car
 IN_FRONT = ("This picture is from a small robot car's camera, looking straight ahead. "
             "The car has stopped because something is very close in front of it.")

@@ -42,6 +42,11 @@ class TaskState:
     just_seen: str = ""       # the target the last look_around or approach saw and named
     not_moving: int = 0       # finished drives in a row that did not change the camera picture
     approaches: int = 0       # approach calls for the searched target without arriving
+    last_move_m: float = 0.0  # how far the last move went (negative: it reversed)
+    # Where the car thinks it is from its own moves (odometry.py): x ahead and y to the left of where
+    # the task started (m), heading (degrees, positive = left)
+    pose: tuple = (0.0, 0.0, 0.0)
+    turns: int = 0            # turn calls in a row without looking (look, look_around, explore, approach)
     # The first sighting of each target ({target: FirstSight}), to compare later ones with.
     # Kept only in memory, and only until the target is reached or the task ends.
     first_seen: dict = field(default_factory=dict)
@@ -52,6 +57,9 @@ class TaskState:
         self.first_seen.clear()
         self.next_target = self.searched = self.just_seen = ""
         self.no_echo = self.not_moving = self.misses = self.approaches = 0
+        self.last_move_m = 0.0
+        self.pose = (0.0, 0.0, 0.0)
+        self.turns = 0
         self.leave_spot()
 
     def leave_spot(self):

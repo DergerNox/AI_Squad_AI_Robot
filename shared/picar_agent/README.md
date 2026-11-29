@@ -19,6 +19,8 @@ the real car through the same ROS 2 names.
 | `picture_math.py` | Cut-outs, picture changes, how far the view turned: pictures without the model |
 | `task_state.py` | What the tools know about the task in progress |
 | `picture_log.py` | Keeps each task's pictures and questions (`PICAR_SAVE_PICTURES`), wipes old runs |
+| `odometry.py` | Where the car thinks it is from its own moves (no outside position): explore uses it not to turn back to where it has been |
+| `explore_report.py` | explore's report: one HTML page per run with every stop's pictures and descriptions, and `index.html` listing them all (`PICAR_REPORTS`, default `~/picar_reports`, never wiped) |
 | `car_client.py` | Talks to the car: picar_base's moves and camera head, the distance sensor |
 | `camera.py` | Gets the camera's newest picture (never an old one) and turns it into the model's picture |
 | `car_config.py` | Reads the car's numbers from its settings file, the same one picar_base uses |

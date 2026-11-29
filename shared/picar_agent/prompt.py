@@ -62,7 +62,8 @@ The car:
   and {radius:.1f} m to the side. Half the steering turns half as much. Reversing with left steering
   turns the front of the car to the right.
 - A safety system stops the car when something is {car.stop_distance_m:g} m or closer in front of the bumper.
-  Reversing is always allowed.
+  Reversing is always allowed. Its distance sensor does not hear soft things (bags, cloth), so drive and
+  turn also check the floor ahead with the camera.
 
 The camera:
 - It sits on a pan/tilt head at the front of the car, {height_cm:.0f} cm above the floor. Pan goes from
