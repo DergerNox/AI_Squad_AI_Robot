@@ -212,7 +212,7 @@ def test_the_twins_prompt_has_its_numbers():
     prompt = words(picar_prompt(car_config.load_car(str(TWIN_FILE))))
     for part in [
         "You drive a small robot car, a simulated Adeept PiCar-B in a room in Gazebo.",
-        "22 cm long and 10 cm wide",
+        "22 cm long and 16 cm wide",
         "It drives at 0.2 m/s, at most 0.6 m per drive call.",
         "Steering goes from -30 to +30 degrees",
         "turns about 20 degrees for every 0.1 m it drives, so a 90 degree turn takes about "
