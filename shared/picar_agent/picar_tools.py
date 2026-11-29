@@ -114,6 +114,10 @@ FLOOR_MIDDLE = (0.4, 0.6)  # a box of empty floor must reach across this part of
 DESCRIBE_LIMIT = 300      # characters of a description (a list of things; the real car's longest was ~200)
 SIDES_JOIN = " | "        # between the descriptions of one stop: the things in one are separated by ";"
 SEEN_LIMIT = 300          # characters of the fact explore saves for later tasks
+SEEN_FACT = "Seen while exploring on"
+# The facts go with every task, in the model's 8k context: after a day of explore runs there were five
+# of these (2026-11-29). Facts saved with remember are not touched.
+SEEN_FACTS_KEPT = 3
 # Where a description's things end: "a white bed with a beige sheet is far, while a blue box ..."
 # Where a thing's name ends and the rest of its clause starts: "a distant gray wall stretches across the
 # background" (the real model on the twin, 2026-11-28)
@@ -714,10 +718,14 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
         things = things_seen(descriptions)
         if things:
             day = datetime.fromtimestamp((clock or time).time()).strftime("%Y-%m-%d")
-            keep_fact(f"Seen while exploring on {day}: " + ", ".join(things))
+            keep_fact(f"{SEEN_FACT} {day}: " + ", ".join(things))
         return things
 
     def keep_fact(fact):
+        if fact.startswith(SEEN_FACT):   # only the newest explore summaries: each is up to 300 characters
+            seen = [i for i, kept in enumerate(memory) if kept.startswith(SEEN_FACT)]
+            for i in reversed(seen[:max(0, len(seen) - (SEEN_FACTS_KEPT - 1))]):
+                del memory[i]
         memory.append(fact[:SEEN_LIMIT])
         del memory[:-20]   # keep the newest 20
         save_memory(memory, memory_file)

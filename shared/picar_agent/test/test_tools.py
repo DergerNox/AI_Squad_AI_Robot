@@ -1540,6 +1540,16 @@ def test_two_things_named_together_are_listed_apart():
 
 
 
+def test_only_the_newest_three_explore_summaries_are_kept(tools, car, vision):
+    use(tools.remember, fact="The red box is behind the door.")
+    for name in ("red ball", "blue cup", "green bag", "white shoe", "black box"):
+        vision.answers = [f"{name}, near"] * 3
+        use(tools.explore, stops=1)
+    memory = picar_tools.load_memory()
+    assert memory[0] == "The red box is behind the door."   # remember's facts stay
+    assert [fact.split(": ")[1] for fact in memory[1:]] == ["green bag", "white shoe", "black box"]
+
+
 def test_a_thing_seen_twice_is_listed_once(tools, car, vision):
     vision.answers = ["a red box is near, while white walls are far", "the red boxes are far",
                       "a blue cylinder is far, while a white wall is near"]
