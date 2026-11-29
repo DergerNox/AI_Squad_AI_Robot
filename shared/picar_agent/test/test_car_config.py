@@ -214,6 +214,7 @@ def test_the_twins_prompt_has_its_numbers():
     for part in [
         "You drive a small robot car, a simulated Adeept PiCar-B in a room in Gazebo.",
         "22 cm long and 16 cm wide",
+        "look (pan_deg 45 and -45)",
         "It drives at 0.2 m/s, at most 0.6 m per drive call.",
         "Steering goes from -30 to +30 degrees",
         "turns about 20 degrees for every 0.1 m it drives, so a 90 degree turn takes about "
@@ -247,6 +248,7 @@ def test_the_real_cars_prompt_gives_its_own_limits():
     prompt = words(picar_prompt(car_config.load_car(str(REAL_FILE))))
     assert "at most 0.74 m per drive call" in prompt   # as exact as drive uses it (was "0.7")
     assert "Pan goes from -40 to 40 degrees" in prompt  # at -50 the pan servo strained (was 90, then 50)
+    assert "look (pan_deg 40 and -40)" in prompt        # was 45: beyond the head's limit
     assert "finish with DONE and tell the user you could not find it" in prompt
 
 

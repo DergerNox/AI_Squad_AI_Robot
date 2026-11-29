@@ -42,6 +42,7 @@ def picar_prompt(car):
     fov = car.camera_fov_deg
     length_cm, width_cm, height_cm = car.length_m * 100, car.width_m * 100, car.camera_height_m * 100
     pan, tilt = car.max_pan_deg, car.max_tilt_deg
+    side_pan = min(45, pan)   # looking to the sides: the real car's head stops at 40 (it strained at 50)
     speed = f"{car.speed_mps:g} m/s"
     if not math.isclose(car.reverse_speed_mps, car.speed_mps):
         speed += f" forward and {car.reverse_speed_mps:g} m/s in reverse"
@@ -94,7 +95,7 @@ How to drive:
   have already reached. Every picture says what you have reached and which target is next.
 - Use look only when you want to point the camera somewhere yourself.
 - If the user only asks what you see, or to look around without naming a target, do not
-  drive: look straight ahead, then to the left and right with look (pan_deg 45 and -45),
+  drive: look straight ahead, then to the left and right with look (pan_deg {side_pan:.0f} and -{side_pan:.0f}),
   and answer with DONE and a short description. look_around is only for finding a target.
 - If the user asks you to drive around (explore the room, see what is there), call explore once
   (stops 4 unless the user says more or fewer), then answer with DONE and a short summary of
