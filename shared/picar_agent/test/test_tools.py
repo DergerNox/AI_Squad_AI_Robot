@@ -148,7 +148,10 @@ class FakeVision:
         # words (WORD_ROWS), in order, the last one repeats; the box is in the middle; "none": not located.
         self.box_bottom = ["upper half"]
         self.same = ["yes"]   # compared with the first sighting (SAME, CLOSE_UP): in order, the last repeats
-        self.box_x = (0.4, 0.6)   # where across the picture the located box is (LOCATE)
+        # where across the picture the located box is (LOCATE); None: where the last answer to WHERE or
+        # OTHER put it (left, middle, right), as a real model's box would be
+        self.box_x = None
+        self.last_where = ""
         # The empty floor ahead (FLOOR): how far down the picture its box starts (0.5: the horizon, all
         # free), in order, the last repeats; None: no empty floor in sight; "": no answer;
         # (x1, top, x2): a box of floor only from x1 to x2 across
@@ -184,10 +187,14 @@ class FakeVision:
             word = self.box_bottom.pop(0) if len(self.box_bottom) > 1 else self.box_bottom[0]
             if word == "none":
                 return SimpleNamespace(content="[]")
-            return SimpleNamespace(content=f"```json\n[{box_json('target', *self.box_x, WORD_ROWS[word])}]\n```")
+            box_x = self.box_x or {"left": (0.05, 0.25), "right": (0.75, 0.95)}.get(self.last_where, (0.4, 0.6))
+            return SimpleNamespace(content=f"```json\n[{box_json('target', *box_x, WORD_ROWS[word])}]\n```")
         if not question.startswith(ANSWERED_IN_ORDER):
             raise AssertionError(f"FakeVision does not know this question: {question[:100]!r}")
-        return SimpleNamespace(content=self.answers.pop(0) if self.answers else "no")
+        answer = self.answers.pop(0) if self.answers else "no"
+        if question.startswith(WHERE_STARTS):
+            self.last_where = questions.place(answer.lower()) or self.last_where
+        return SimpleNamespace(content=answer)
 
 
 NAME_IT_START = picar_tools.NAME_IT.split("{thing}")[0]
@@ -199,6 +206,9 @@ assert picar_tools.CLOSE_UP.startswith(SAME_START)   # both compare with the fir
 ANSWERED_IN_ORDER = tuple(text.split("{")[0] for text in (
     questions.WHERE, questions.OTHER, questions.IN_FRONT, questions.IN_FRONT_FIRST, questions.DESCRIBE,
     questions.FREER))
+# A "left" box (FakeVision: 5-25 % across) is this far from straight ahead in the twin's 62 degree picture
+LEFT_BOX_DEG = (0.5 - 0.15) * 62
+WHERE_STARTS = tuple(text.split("{")[0] for text in (questions.WHERE, questions.OTHER))
 WORD_ROWS = {"bottom edge": 0.99, "lower third": 0.83, "middle": 0.55, "upper half": 0.4}
 
 
@@ -627,8 +637,8 @@ def test_close_to_a_target_the_sensor_does_not_hear_side_corrections_reverse(too
     vision.answers = ["middle", "left", "middle"]
     vision.box_bottom = ["lower third", "bottom edge"]
     use(tools.approach, target="blue box")
-    # 10 cm straight, then 10 degrees left while reversing (0.05 m at 200 deg/m), then arrived
-    assert car.moves == [move(1.0, 0.0, 0.5), move(-1.0, -30.0, 0.05 / 0.2)]
+    # 10 cm straight, then half the box's angle left while reversing, then arrived
+    assert car.moves == [move(1.0, 0.0, 0.5), move(-1.0, -30.0, LEFT_BOX_DEG / 2 / 200 / 0.2)]
 
 
 def test_a_target_the_sensor_hears_gets_the_usual_side_correction(tools, car, vision):
@@ -636,7 +646,7 @@ def test_a_target_the_sensor_hears_gets_the_usual_side_correction(tools, car, vi
     vision.answers = ["middle", "left"]
     vision.box_bottom = ["lower third"]
     use(tools.approach, target="blue box")
-    assert car.moves[1] == move(1.0, 30.0, 0.1 / 0.2)   # 20 degrees forward, as before
+    assert car.moves[1] == move(1.0, 30.0, LEFT_BOX_DEG / 200 / 0.2)   # the box's angle forward
 
 
 @pytest.mark.parametrize("answer", ["middle", "upper half", "", "i do not know"])
@@ -1734,9 +1744,23 @@ def test_approach_turns_towards_a_target_at_the_side_and_reverses_if_that_did_no
     car.results = [("done", 1.0, 4.0), ("done", 1.0, 4.0), ("obstacle", 1.0, 0.2)]
     vision.answers = ["left", "left", "middle"]
     text = use(tools.approach, target="red box").content
-    # 20 degrees at 200 deg/m = 0.1 m at full steering, then the same while reversing
-    assert car.moves == [move(1.0, 30.0, 0.5), move(-1.0, -30.0, 0.5), move(1.0, 0.0, 3.0)]
+    # the box's angle at 200 deg/m at full steering, then the same while reversing
+    arc_s = LEFT_BOX_DEG / 200 / 0.2
+    assert car.moves == [move(1.0, 30.0, arc_s), move(-1.0, -30.0, arc_s), move(1.0, 0.0, 3.0)]
     assert text.startswith("Approach to the red box: turned left, turned left reversing, drove 0.60 m.")
+
+
+@pytest.mark.parametrize("box_x, moves_made", [
+    ((0.38, 0.6), [move(1.0, 0.0, 3.0)]),                        # centre 49 %: straight on, whatever the words
+    ((0.6, 0.8), [move(1.0, -30.0, (0.7 - 0.5) * 62 / 200 / 0.2)])])   # centre 70 %: 12.4 degrees right
+def test_approach_goes_by_the_targets_box_not_the_words(tools, car, vision, box_x, moves_made):
+    # the real car wobbled left/right nine times at a small slipper whose box stayed in the middle
+    # (2026-11-25)
+    car.results = [("obstacle", 1.0, 0.2)]
+    vision.answers = ["left"]
+    vision.box_x = box_x
+    use(tools.approach, target="red box")
+    assert car.moves[:1] == moves_made
 
 
 def test_approach_backs_up_towards_a_target_it_lost(tools, car, vision):

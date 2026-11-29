@@ -32,6 +32,10 @@ from questions import CLOSE_UP
 from task_state import BACK_UP_M
 
 SIDE_OFFSET_DEG = 20      # something on the left/right of a picture is about this far from its middle
+# Which way to go by the target's box, not by the words left/middle/right: on the real car the words
+# flipped left/right nine times at a small slipper while its box stayed in the middle (2026-11-25).
+BOX_MIDDLE = 0.12         # a box centred this close to the picture's middle (of its width): straight on
+SIDE_MIN_DEG, SIDE_MAX_DEG = 8.0, 30.0   # a side correction turns by the box's angle, within these
 APPROACH_MAX_STEPS = 12   # steps per approach call
 APPROACH_MIN_M = 0.2      # shortest step straight at the target
 # Close to a target the sensor does not hear (a low box on the real car: its beam passed over
@@ -74,6 +78,7 @@ class Approach:
         self.filled = False      # at the last straight step it filled the picture's width, low down
         self.filled_box = None   # its box then (x1, y1, x2, y2)
         self.last_row = None     # how far down the picture it reached when last located
+        self.bearing = None      # how far from straight ahead its box is (degrees, + left), None: no box
         self.right_there = car.floor and floor_distance(car.floor, 1.0)   # the bottom edge, metres
 
     # ---------- the call ----------
@@ -142,6 +147,7 @@ class Approach:
             if self.last in ("", "lost"):
                 return "stop"   # not in the picture, or still not after backing up
             return self.back_up(picture)
+        located = self.by_the_box(picture, located)
         if self.where == "middle":
             return self.straight(picture, located)
         return self.to_the_side(picture)
@@ -194,7 +200,8 @@ class Approach:
             return arrived
         car, where = self.car, self.where
         careful = self.close and self.deaf
-        offset = SIDE_OFFSET_DEG / 2 if careful else SIDE_OFFSET_DEG
+        offset = SIDE_OFFSET_DEG if self.bearing is None else min(max(abs(self.bearing), SIDE_MIN_DEG), SIDE_MAX_DEG)
+        offset = offset / 2 if careful else offset
         angle = offset if where == "left" else -offset
         arc = abs(angle) / car.turn_deg_per_m
         steering = math.copysign(car.max_steering_deg, angle)
@@ -236,6 +243,20 @@ class Approach:
         return "stop" if self.stop else "next"
 
     # ---------- where the target is ----------
+
+    def by_the_box(self, picture, located):
+        """Where the target is, by its box (the one nearest where the words put it): self.where
+        becomes left/middle/right by the box's centre, self.bearing its angle. Without a box the
+        words stand. Returns the boxes, for the straight step."""
+        located = located or self.eyes.locate(picture, self.target, "where exactly")
+        self.bearing = None
+        if not located:
+            return None
+        _, x1, _, x2, _ = nearest_boxes(located, self.where)[0]
+        centre = (x1 + x2) / 2
+        self.bearing = (0.5 - centre) * self.car.camera_fov_deg
+        self.where = ("middle" if abs(centre - 0.5) <= BOX_MIDDLE else "left" if centre < 0.5 else "right")
+        return located
 
     def target_row(self, picture, boxes=None):
         """How far down the picture the target reaches (1 = the bottom edge), None if the
