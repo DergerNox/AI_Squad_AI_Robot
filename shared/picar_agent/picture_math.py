@@ -37,8 +37,8 @@ def cut_out(picture, x1, y1, x2, y2, margin=0.05):
     small margin, as a picture of its own. Small parts are enlarged to CROP_MIN_PX: a box 20 %
     of the picture wide is only about 130 pixels, too little for the model to tell a wardrobe
     from a bed (real car, 2026-11-20)."""
-    image = image_of(picture)
-    w, h = image.size
+    image = image_of({"images": [picture["full"]]}) if picture.get("full") else image_of(picture)
+    w, h = image.size   # the whole camera picture when there is one: more pixels for close looks
     box = (max(0, int((x1 - margin) * w)), max(0, int((y1 - margin) * h)),
            min(w, int((x2 + margin) * w) + 1), min(h, int((y2 + margin) * h) + 1))
     part = image.crop(box)

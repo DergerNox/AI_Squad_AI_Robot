@@ -10,6 +10,7 @@ stopped sending, so newest_frame checks each picture's arrival time. as_picture 
 ROS image into the picture the model gets.
 """
 
+import base64
 import time
 
 import cv2
@@ -72,7 +73,7 @@ def as_picture(image):
     rgb8, bgr8, rgba8, bgra8 (camera_ros can send 4 channels) or mono8, also with padded
     rows (step longer than width x channels)."""
     if not hasattr(image, "encoding"):   # CompressedImage: format and data only
-        return MultimodalArtifact(images=[preprocess_image(decoded(image))], audios=[])
+        return picture_of(decoded(image), bytes(image.data))
     channels = CHANNELS.get(image.encoding)
     if channels is None:
         raise ValueError(f"the camera sends {image.encoding} pictures, which the agent cannot "
@@ -87,7 +88,26 @@ def as_picture(image):
         pixels = pixels[:, :, :3]                 # without alpha
     elif channels == 1:
         pixels = np.repeat(pixels, 3, axis=2)     # grey in all three colours
-    return MultimodalArtifact(images=[preprocess_image(np.ascontiguousarray(pixels))], audios=[])
+    return picture_of(np.ascontiguousarray(pixels))
+
+
+# The model gets pictures this wide (or narrower): a bigger camera picture is shrunk for it, and kept whole
+# under "full" for close looks, which cut a part out of it (picture_math.cut_out): the real car's close looks
+# at small things were 30-60 pixels, enlarged ten times (2026-11-20)
+MODEL_WIDTH = 640
+
+
+def picture_of(pixels, original=None):
+    """Red, green, blue pixels as the tools' picture: {"images": [what the model gets], "audios": []}, and
+    "full": the whole picture when it is wider than MODEL_WIDTH (the camera's own file, original, when
+    there is one: making a PNG of 1280 x 960 took 0.8 s for every picture, real car 2026-11-29)."""
+    height, width = pixels.shape[:2]
+    if width <= MODEL_WIDTH:
+        return MultimodalArtifact(images=[preprocess_image(pixels)], audios=[])
+    small = cv2.resize(pixels, (MODEL_WIDTH, round(height * MODEL_WIDTH / width)), interpolation=cv2.INTER_AREA)
+    picture = MultimodalArtifact(images=[preprocess_image(np.ascontiguousarray(small))], audios=[])
+    picture["full"] = base64.b64encode(original).decode() if original else preprocess_image(pixels)
+    return picture
 
 
 def decoded(image):

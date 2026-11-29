@@ -79,6 +79,30 @@ def test_a_jpeg_comes_out_red_green_blue():
         assert max(abs(r - want[0]), abs(g - want[1]), abs(b - want[2])) < 40
 
 
+def size(data):
+    return Image.open(io.BytesIO(base64.b64decode(data))).size
+
+
+def test_a_big_picture_reaches_the_model_at_640_and_is_kept_whole_for_close_looks():
+    # the real car's camera at 1280 x 960 (2026-11-29)
+    big = compressed(np.zeros((960, 1280, 3), np.uint8), "JPEG")
+    picture = as_picture(big)
+    assert size(picture["images"][0]) == (640, 480) and size(picture["full"]) == (1280, 960)
+
+
+def test_a_picture_of_640_or_less_has_no_full_copy():
+    assert "full" not in as_picture(compressed(np.zeros((480, 640, 3), np.uint8), "PNG"))
+
+
+def test_close_looks_are_cut_out_of_the_whole_picture():
+    from picture_math import cut_out
+    pixels = np.zeros((960, 1280, 3), np.uint8)
+    pixels[480:, 640:] = 255                       # the bottom right quarter is white
+    part = cut_out(as_picture(compressed(pixels, "PNG")), 0.5, 0.5, 1.0, 1.0, margin=0)
+    assert size(part["images"][0]) == (640, 480)   # 640 x 480 pixels of the camera's, not 320 x 240
+    assert colours(part)[10][10] == (255, 255, 255)
+
+
 def test_a_picture_that_cannot_be_decoded_says_what_to_check():
     broken = SimpleNamespace(format="jpeg", data=b"not a picture")
     with pytest.raises(ValueError, match="cannot be decoded: is the camera_topic"):
