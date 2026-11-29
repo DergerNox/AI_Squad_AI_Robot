@@ -13,6 +13,7 @@ Every model gets CompactHistory mixed in, so it always sees a shortened conversa
 """
 
 import os
+import time
 
 from history import compress_history
 
@@ -23,6 +24,14 @@ DEFAULT_TEMPERATURE = 0.2
 # got "no" one hour and "yes" the next (the bed's drawer, real car, 2026-11-24).
 VISION_TEMPERATURE = 0.0
 OLLAMA_CONTEXT = 8192   # tokens; compress_history keeps each request well under it
+# A server with an OpenAI-style API, like the university's (Open WebUI): its qwen3-vl:8b thinks before
+# it answers (200-400 hidden tokens). Capped at 400 it gave empty answers; uncapped, one question ran
+# 282 s, and then the server refused the model for a minute: "All deployments for selected model are in
+# cooldown. Try again in 60 seconds" (2026-11-29).
+OPENAI_MAX_TOKENS = 2000
+OPENAI_TIMEOUT_S = 120
+COOLDOWN_WAIT_S = 65
+COOLDOWN_TRIES = 2
 
 
 class CompactHistory:
@@ -35,6 +44,47 @@ class CompactHistory:
 
     def _stream(self, messages, stop=None, run_manager=None, **kwargs):
         return super()._stream(compress_history(messages), stop, run_manager, **kwargs)
+
+
+def in_cooldown(error):
+    """True if the server refused because it has put the model in cooldown for a while."""
+    text = str(error)
+    return "No deployments available" in text or "in cooldown" in text
+
+
+class WaitOutCooldown:
+    """Mixed into a chat model class: when the server has put the model in cooldown, wait and try
+    again (COOLDOWN_TRIES times) instead of failing the task."""
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        for attempt in range(COOLDOWN_TRIES + 1):
+            try:
+                return super()._generate(messages, stop, run_manager, **kwargs)
+            except Exception as error:
+                if attempt == COOLDOWN_TRIES or not in_cooldown(error):
+                    raise
+                wait_out(error)
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        for attempt in range(COOLDOWN_TRIES + 1):
+            try:   # a refusal comes before the first piece of the answer
+                pieces = super()._stream(messages, stop, run_manager, **kwargs)
+                first = next(pieces)
+            except StopIteration:
+                return
+            except Exception as error:
+                if attempt == COOLDOWN_TRIES or not in_cooldown(error):
+                    raise
+                wait_out(error)
+                continue
+            yield first
+            yield from pieces
+            return
+
+
+def wait_out(error):
+    print(f"\n[the model server is cooling the model down: waiting {COOLDOWN_WAIT_S} s]")
+    time.sleep(COOLDOWN_WAIT_S)
 
 
 def settings():
@@ -68,10 +118,11 @@ def ollama_model(model, base_url, temperature):
 def openai_model(model, base_url, temperature):   # the key comes from OPENAI_API_KEY
     from langchain_openai import ChatOpenAI
 
-    class CompactChatOpenAI(CompactHistory, ChatOpenAI):
+    class CompactChatOpenAI(CompactHistory, WaitOutCooldown, ChatOpenAI):
         pass
 
-    return CompactChatOpenAI(model=model, base_url=base_url, temperature=temperature)
+    return CompactChatOpenAI(model=model, base_url=base_url, temperature=temperature,
+                             max_tokens=OPENAI_MAX_TOKENS, timeout=OPENAI_TIMEOUT_S, max_retries=1)
 
 
 def google_model(model, base_url, temperature):   # the key comes from GOOGLE_API_KEY

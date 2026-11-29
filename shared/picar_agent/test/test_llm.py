@@ -75,6 +75,8 @@ def test_openai_or_a_compatible_server(env):
     assert (model.model_name, model.openai_api_base, model.temperature) == (
         "some-model", "https://example.invalid/v1", 0.2)
     assert description == "openai, some-model at https://example.invalid/v1"
+    # the university's thinking model: room for its thinking, and no answer may hang for minutes
+    assert (model.max_tokens, model.request_timeout) == (llm.OPENAI_MAX_TOKENS, llm.OPENAI_TIMEOUT_S)
 
 
 def test_gemini_ignores_the_server_address(env):
@@ -143,3 +145,55 @@ def test_the_model_gets_the_shortened_conversation_and_everything_else(method):
     assert kind == method.strip("_")
     assert [m.content for m in messages] == ["You drive a car.", "task 1", "DONE task 1", "task 2"]
     assert (stop, run_manager, kwargs) == (["STOP"], "callbacks", {"extra": 1})
+
+
+# ---------- a server that cools the model down ----------
+
+COOLDOWN = ('Error code: 400 - {"detail":"No deployments available for selected model, Try again in 60 seconds. '
+            'All deployments for selected model are in cooldown."}')
+
+
+class Refusing:
+    """A chat model's own _generate/_stream that the server refuses `refusals` times first."""
+
+    def __init__(self, refusals, error=COOLDOWN):
+        self.refusals, self.error, self.calls = refusals, error, 0
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.calls += 1
+        if self.calls <= self.refusals:
+            raise RuntimeError(self.error)
+        return "answer"
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        self.calls += 1
+        if self.calls <= self.refusals:
+            raise RuntimeError(self.error)
+        yield from ["an", "swer"]
+
+
+class Waiting(llm.WaitOutCooldown, Refusing):
+    pass
+
+
+@pytest.fixture
+def waits(monkeypatch):
+    slept = []
+    monkeypatch.setattr(llm.time, "sleep", slept.append)
+    return slept
+
+
+def test_a_model_in_cooldown_is_waited_for_and_asked_again(waits):
+    model = Waiting(refusals=2)
+    assert model._generate(["hi"]) == "answer" and model.calls == 3
+    assert waits == [llm.COOLDOWN_WAIT_S] * 2
+    streaming = Waiting(refusals=1)
+    assert list(streaming._stream(["hi"])) == ["an", "swer"] and len(waits) == 3
+
+
+def test_it_gives_up_after_the_last_try_and_other_errors_fail_at_once(waits):
+    with pytest.raises(RuntimeError, match="cooldown"):
+        Waiting(refusals=llm.COOLDOWN_TRIES + 1)._generate(["hi"])
+    with pytest.raises(RuntimeError, match="Invalid API key"):
+        list(Waiting(refusals=1, error="Error code: 401 - Invalid API key")._stream(["hi"]))
+    assert len(waits) == llm.COOLDOWN_TRIES
