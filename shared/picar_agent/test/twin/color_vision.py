@@ -1,7 +1,7 @@
 """A stand-in for the vision model in tests: answers the tools' picture questions by colour.
 
-It sees the twin's red, blue and yellow objects exactly, so a test measures how the
-tools drive, not how well a real model sees.
+It sees the twin's red, blue and yellow objects exactly, and the twin's light wood floor (the
+walls are grey), so a test measures how the tools drive, not how well a real model sees.
 """
 import base64
 import io
@@ -47,7 +47,70 @@ def box(mask, label):
     return f'[{{"bbox_2d": [{x1}, {y1}, {x2}, {y2}], "label": "{label}"}}]'
 
 
-def answer(question, b64):
+def floor_mask(px):
+    """The twin's light wood floor (shadows too): reddish brown, not grey (walls), not an object."""
+    r, g, b = px[..., 0], px[..., 1], px[..., 2]
+    return (r - b > 25) & (g - b > 10) & (r >= g) & ~COLOURS["red"](r, g, b) & ~COLOURS["yellow"](r, g, b)
+
+
+def floor_top(px):
+    """How far up the picture the empty floor reaches straight ahead, as a fraction from the top (1.0:
+    none): in every column of the middle third, from the bottom up to the first thing on it (three
+    pixels in a row that are not floor); the nearest thing counts."""
+    height, width = px.shape[:2]
+    floor = floor_mask(px)[:, width // 3: 2 * width // 3]
+    blocked = ~floor[:-2] & ~floor[1:-1] & ~floor[2:]   # row i and the two below it are not floor
+    top = 0.0
+    for column in range(floor.shape[1]):
+        rows = np.where(blocked[:, column])[0]
+        top = max(top, (rows.max() + 3) / height if rows.size else 0.0)
+    return min(top, 1.0)
+
+
+def free_floor(b64):
+    """picar_tools' FLOOR question: a box of the empty floor in front, from the bottom edge up to the
+    first thing standing on it; [] if something reaches the bottom edge."""
+    top = floor_top(pixels(b64))
+    if top >= 0.99:
+        return "[]"
+    return f'[{{"bbox_2d": [0, {round(1000 * top)}, 1000, 1000], "label": "empty floor"}}]'
+
+
+def freer(first, second):
+    """picar_tools' FREER question: the picture with more empty floor in its lower half."""
+    def floor_share(b64):
+        px = pixels(b64)
+        return floor_mask(px[px.shape[0] // 2:]).mean()
+    return "first" if floor_share(first) >= floor_share(second) else "second"
+
+
+def describe(b64):
+    """picar_tools' DESCRIBE question, in the real model's way: "a red box is near, while white walls
+    are far". Near: the thing reaches below 80 % of the picture's height (about 0.6 m)."""
+    px = pixels(b64)
+    height = px.shape[0]
+    things = []
+    for colour, is_colour in COLOURS.items():
+        mask = is_colour(px[..., 0], px[..., 1], px[..., 2])
+        if mask.sum() >= 40:
+            bottom = (np.where(mask.any(axis=1))[0].max() + 1) / height
+            things.append(f"a {TWIN_OBJECTS[colour]} is {'near' if bottom >= 0.8 else 'far'}")
+    wall_near = floor_top(px) >= 0.8
+    walls = "a white wall is near" if wall_near else "white walls are far"
+    return (", and ".join(things) + ", while " + walls) if things else walls
+
+
+def answer(question, images):
+    """The answer to one picture question; images: the picture (base64), or a list of them (the
+    question is about the last one; FREER compares the first and the last)."""
+    images = images if isinstance(images, list) else [images]
+    b64 = images[-1]
+    if question.startswith("Locate the empty floor"):
+        return free_floor(b64)
+    if question.startswith("Both pictures are from") and "more empty floor" in question:
+        return freer(images[0], images[-1])
+    if "Name the main things" in question:
+        return describe(b64)
     located = re.match(r"Locate the (\w+) ", question)
     if located:   # picar_tools.LOCATE: a box around the colour asked about
         colour = located.group(1)
@@ -90,4 +153,4 @@ class ColourVision:
         question = message.content if isinstance(message.content, str) else " ".join(
             part.get("text", "") for part in message.content if isinstance(part, dict))
         # with two pictures (a first sighting, then the picture now) the question is about the last
-        return type("Answer", (), {"content": answer(question, message.images[-1])})()
+        return type("Answer", (), {"content": answer(question, list(message.images))})()

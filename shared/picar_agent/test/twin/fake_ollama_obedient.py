@@ -19,9 +19,18 @@ def call(name, **args):
     return {"content": "", "tool_calls": [{"function": {"name": name, "arguments": args}}]}
 
 
+EXPLORE_WORDS = ("drive around", "explore", "look around the room")
+
+
 def decide(messages):
     tool_texts = [m.get("content") or "" for m in messages if m["role"] == "tool"]
     last = tool_texts[-1] if tool_texts else ""
+    task = next((m.get("content") or "" for m in messages if m["role"] == "user"), "").lower()
+    if any(words in task for words in EXPLORE_WORDS):   # "drive around and tell me what you see"
+        if not tool_texts:
+            return call("explore", stops=int(os.environ.get("FAKE_EXPLORE_STOPS", "4")))
+        seen = re.findall(r"(?:ahead|to the left|to the right): ([^;.]+)", last)
+        return {"content": "DONE. I drove around and saw: " + "; ".join(dict.fromkeys(seen))[:300]}
     target = TARGETS[state["i"]]
     nxt = TARGETS[state["i"] + 1] if state["i"] + 1 < len(TARGETS) else ""
     if "call reached now" in last:
@@ -69,7 +78,7 @@ class H(BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = req.get("messages", [])
         if not req.get("tools"):   # a picture question from a tool
-            step = {"content": answer(messages[-1].get("content") or "", messages[-1]["images"][0])}
+            step = {"content": answer(messages[-1].get("content") or "", messages[-1]["images"])}
         else:
             step = decide(messages)
             state["steps"] += 1

@@ -56,9 +56,11 @@
         </collision>
         <visual name="visual">
           <geometry><plane><normal>0 0 1</normal><size>10 10</size></plane></geometry>
+          <!-- light wood, like the real car's room: grey floor and grey walls looked the same in
+               the camera, so no floor check could find where the floor ends -->
           <material>
-            <ambient>0.55 0.55 0.55 1</ambient>
-            <diffuse>0.55 0.55 0.55 1</diffuse>
+            <ambient>0.62 0.47 0.32 1</ambient>
+            <diffuse>0.62 0.47 0.32 1</diffuse>
             <specular>0.1 0.1 0.1 1</specular>
           </material>
         </visual>

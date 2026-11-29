@@ -38,9 +38,22 @@ def place(x, y, yaw_deg):
     time.sleep(2.0)
 
 
+NUMBER = r"-?\d+(?:\.\d+)?(?:e[-+]?\d+)?"
+
+
+def car_pose(tries=5):
+    """The car's true x, y and heading from Gazebo; gz sometimes answers with nothing: ask again."""
+    for _ in range(tries):
+        numbers = re.findall(NUMBER, gz("model", "-m", "picar", "-p").split("Pose")[-1])
+        if len(numbers) >= 6:
+            x, y, _, _, _, yaw = (float(v) for v in numbers[:6])
+            return x, y, yaw
+        time.sleep(0.5)
+    raise RuntimeError("gz did not say where the car is")
+
+
 def truth(target):
-    out = gz("model", "-m", "picar", "-p")
-    x, y, _, _, _, yaw = [float(v) for v in re.findall(r"-?\d+\.\d+", out.split("Pose")[-1])[:6]]
+    x, y, yaw = car_pose()
     (tx, ty), radius = TARGETS[target]
     sx, sy = x + SONAR_X * math.cos(yaw), y + SONAR_X * math.sin(yaw)
     gap = math.hypot(tx - sx, ty - sy) - radius
