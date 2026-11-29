@@ -54,6 +54,16 @@ FLOOR = ('Locate the empty floor in front of the camera: the part of the floor w
          'from the bottom edge of the image up to the first thing on it. Output its bounding box in JSON: '
          '[{"bbox_2d": [x1, y1, x2, y2], "label": "empty floor"}], or [] if there is none.')
 
+# What stands on the floor right in front of and beside the car, asked with the camera looking down: at
+# tilt 0 the floor within ~0.4 m is below the picture and the distance sensor's beam is narrow, so a
+# thing beside the path was seen by neither (the twin's car touched a cylinder there, 2026-11-29).
+# Naming the kinds of things helped: asked for "every object standing on the floor" the real model missed
+# the office chair's base, wheel and a can in a car picture; this wording found them (2026-11-29).
+STANDING = ('Locate everything on the floor in this picture that a small robot car could bump into: furniture '
+            'and chair legs, chair bases and wheels, shoes, bags, boxes, bottles, cans, cables. Output the '
+            'bounding boxes in JSON: [{"bbox_2d": [x1, y1, x2, y2], "label": "what it is"}], or [] if the '
+            'floor is clear.')
+
 # Asked about the picture when the safety system has stopped the car
 IN_FRONT = ("This picture is from a small robot car's camera, looking straight ahead. "
             "The car has stopped because something is very close in front of it.")

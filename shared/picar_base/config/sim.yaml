@@ -24,6 +24,7 @@ picar_agent:
     description: "a simulated Adeept PiCar-B in a room in Gazebo"   # what the AI is told it drives
     length_m: 0.22
     width_m: 0.16             # across the wheels (the URDF: centres 0.135 m apart, 0.026 m wide); the body is 0.10
+    camera_to_front_m: 0.11   # the camera's mast is over the middle of the chassis (URDF)
     turn_deg_per_m: 200.0     # heading change per metre at full steering (measured in the twin)
     head_deg_per_s: 150.0     # how fast the camera head turns (measured in the twin)
     camera_height_m: 0.17

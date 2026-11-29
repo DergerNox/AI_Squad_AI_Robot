@@ -180,6 +180,9 @@ class ExploreReport:
                              else f"distance sensor: {reading:.2f} m ahead")
             if stop.get("floor") is not None:
                 facts.append(f"camera: about {stop['floor']:.1f} m of empty floor ahead")
+            if stop.get("in_the_way"):
+                what, metres = stop["in_the_way"]
+                facts.append(f"looking down: {what} {metres:.2f} m ahead, in the way")
             how = stop["how"] + (f" ({'; '.join(facts)})" if facts else "")
             seen = dict((side, (words, data)) for side, words, data in stop["seen"])
             figures = []

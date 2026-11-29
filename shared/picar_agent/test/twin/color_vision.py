@@ -100,6 +100,24 @@ def describe(b64):
     return "; ".join(things)
 
 
+def standing(b64):
+    """picar_tools' STANDING question (asked looking down): a box around each coloured object and one around
+    any wall in sight (grey: neither floor nor an object)."""
+    px = pixels(b64)
+    boxes = []
+    objects = np.zeros(px.shape[:2], bool)
+    for colour, is_colour in COLOURS.items():
+        mask = is_colour(px[..., 0], px[..., 1], px[..., 2])
+        objects |= mask
+        found = box(mask, TWIN_OBJECTS[colour])
+        if found != "[]":
+            boxes.append(found[1:-1])
+    wall = ~floor_mask(px) & ~objects
+    if wall.sum() >= 200:
+        boxes.append(box(wall, "wall")[1:-1])
+    return "[" + ", ".join(boxes) + "]"
+
+
 def answer(question, images):
     """The answer to one picture question; images: the picture (base64), or a list of them (the
     question is about the last one; FREER compares the first and the last)."""
@@ -107,6 +125,8 @@ def answer(question, images):
     b64 = images[-1]
     if question.startswith("Locate the empty floor"):
         return free_floor(b64)
+    if "a small robot car could bump into" in question:
+        return standing(b64)
     if question.startswith("Both pictures are from") and "more empty floor" in question:
         return freer(images[0], images[-1])
     if "Name the main things" in question:

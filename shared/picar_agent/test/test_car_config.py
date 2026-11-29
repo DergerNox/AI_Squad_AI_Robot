@@ -54,7 +54,8 @@ def test_the_real_car_starts_with_the_twins_numbers():
                          "speed_mps", "reverse_speed_mps", "max_speed",    # measured 2026-11-17
                          "power", "reverse_power", "max_pan_deg",
                          "approach_step_m", "camera_fov_deg",               # 2026-11-24
-                         "turn_power", "turn_speed_mps", "start_lag_s", "floor"}
+                         "turn_power", "turn_speed_mps", "start_lag_s", "floor",
+                         "camera_to_front_m"}                               # 2026-11-29, an estimate
 
 
 def test_the_real_car_looks_again_after_shorter_approach_steps():

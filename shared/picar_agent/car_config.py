@@ -62,6 +62,7 @@ class Car:
     own_parts: str            # what the camera may see of the car itself
     camera_topic: str = "/camera/image_raw"   # .../compressed: JPEGs (the real car, over Wi-Fi)
     approach_step_m: float = None   # approach's longest step between two looks; None: max_drive_m
+    camera_to_front_m: float = 0.0  # how far the camera sits behind the front of the car (the bumper)
     # Turns (steering of TURNING x max_steering_deg or more): at full lock the real car's wheels
     # barely roll at the forward power (2026-11-24). None: the forward power and speed.
     turn_power: float = None
@@ -162,6 +163,7 @@ def load_car(spec=None, share=ros_share):
         own_parts=text(agent, "own_parts", path),
         camera_topic=topic(agent, "camera_topic", path, Car.camera_topic),
         approach_step_m=optional_length(agent, "approach_step_m", path),
+        camera_to_front_m=optional_length(agent, "camera_to_front_m", path) or 0.0,
         turn_power=turn_power,
         turn_speed_mps=turn_speed,
         floor_measured=optional_flag(agent, "floor_measured", True, path),

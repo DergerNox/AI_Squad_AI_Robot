@@ -157,6 +157,7 @@ class FakeVision:
         # (x1, top, x2): a box of floor only from x1 to x2 across
         self.floor_top = [0.5]
         self.pictures = []    # how many pictures came with each question
+        self.standing = []    # looking down (STANDING): boxes (x1, y1, x2, y2) of things on the floor
 
     def invoke(self, messages, config=None):
         question = messages[0].content[0]["text"]
@@ -183,6 +184,9 @@ class FakeVision:
             box = (f'{{"bbox_2d": [{round(x1 * 1000)}, {round(top * 1000)}, {round(x2 * 1000)}, 1000], '
                    '"label": "empty floor"}}')
             return SimpleNamespace(content=f"[{box}]")
+        if question == picar_tools.STANDING:   # looking down: what is in the car's way
+            return SimpleNamespace(content=json.dumps([{"bbox_2d": [round(v * 1000) for v in box], "label": "box"}
+                                                       for box in self.standing]))
         if question.startswith(LOCATE_START):   # where exactly: not one of the answers
             word = self.box_bottom.pop(0) if len(self.box_bottom) > 1 else self.box_bottom[0]
             if word == "none":
@@ -408,11 +412,17 @@ def test_drive_is_limited_to_0_6_m_and_30_degrees(tools, car):
 
 def test_drive_points_the_camera_straight_ahead_first(tools, car):
     use(tools.drive, distance_m=0.2)
-    use(tools.drive, distance_m=0.2)
-    assert car.calls == ["look", "move", "move"]   # the head was unknown only at first
     use(tools.look, pan_deg=45)
     use(tools.drive, distance_m=0.2)
-    assert car.looks[-1] == (0.0, 0.0) and car.calls[-2:] == ["look", "move"]
+    # before every move the head looks straight ahead (after looking down at the car's way)
+    before_move, head = [], None
+    looks = iter(car.looks)
+    for call in car.calls:
+        head = next(looks) if call == "look" else head
+        if call == "move":
+            before_move.append(head)
+    assert before_move == [(0.0, 0.0), (0.0, 0.0)]
+    assert (0.0, picar_tools.DOWN_TILT_DEG) in car.looks
 
 
 def test_drive_returns_a_picture(tools):
@@ -514,6 +524,68 @@ def test_reversing_and_tiny_drives_do_not_ask_about_the_floor(tools, car, vision
     use(tools.drive, distance_m=-0.3)
     use(tools.drive, distance_m=0.05)
     assert picar_tools.FLOOR not in vision.questions and len(car.moves) == 2
+
+
+# ---------- looking down before a forward drive ----------
+
+def test_where_a_point_of_the_picture_is_on_the_floor():
+    half_v = math.tan(math.radians(31)) * 0.75            # the twin: 62 degrees wide, 4:3
+    ahead, right = picar_tools.ground_point(1.0, 0.5, 0, 0.17, 62)
+    assert (ahead, right) == (pytest.approx(0.17 / half_v), pytest.approx(0.0))   # level: 0.38 m
+    ahead, _ = picar_tools.ground_point(1.0, 0.5, -30, 0.17, 62)
+    assert ahead == pytest.approx(0.17 / math.tan(math.radians(30) + math.atan(half_v)))   # down: 0.12 m
+    assert picar_tools.ground_point(1.0, 1.0, 0, 0.17, 62)[1] > 0           # the right edge: to the right
+    assert picar_tools.ground_point(0.0, 0.5, 0, 0.17, 62) is None          # above the horizon
+
+
+def test_drive_looks_down_and_stops_short_of_a_thing_in_its_way(tools, car, vision):
+    # the twin's car drove its wheel into a cylinder beside its path (2026-11-29)
+    vision.standing = [(0.4, 0.2, 0.6, 0.4)]          # in the middle, about 0.26 m past the front
+    ahead, _ = picar_tools.ground_point(0.4, 0.4, picar_tools.DOWN_TILT_DEG, 0.17, 62)
+    room = ahead - TWIN.camera_to_front_m - picar_tools.PATH_KEEP_M
+    text = use(tools.drive, distance_m=0.5).content
+    assert car.moves == [move(1.0, 0.0, pytest.approx(room / 0.2, abs=0.01))]
+    assert f"Looking down, the camera saw box about {room + picar_tools.PATH_KEEP_M:.2f} m ahead" in text
+
+
+def test_drive_does_not_move_with_a_thing_right_in_front_of_the_wheels(tools, car, vision):
+    vision.standing = [(0.0, 0.6, 0.3, 1.0)]          # at the bottom edge, left: below the picture at tilt 0
+    text = use(tools.drive, distance_m=0.5).content
+    assert car.moves == []
+    assert text.startswith("Did not move: looking down, the camera sees box on the floor")
+    assert car.looks[-1] == (0.0, 0.0)                # it looks ahead again for its picture
+
+
+def test_a_label_copied_from_the_questions_examples_is_cut_short(tools, car, vision, monkeypatch):
+    vision.standing = [(0.0, 0.6, 0.3, 1.0)]
+    real = vision.invoke
+
+    def copying(messages, config=None):   # the real model's label on the car (2026-11-29)
+        answer = real(messages, config)
+        return SimpleNamespace(content=answer.content.replace('"box"', '"furniture and chair legs, chair bases"'))
+    monkeypatch.setattr(vision, "invoke", copying)
+    text = use(tools.drive, distance_m=0.5).content
+    assert "the camera sees furniture and chair legs on the floor" in text
+
+
+def test_a_thing_well_beside_the_wheels_does_not_stop_the_drive(tools, car, vision):
+    vision.standing = [(0.0, 0.3, 0.1, 0.6)]          # far left, higher up: clear of the wheels' track
+    use(tools.drive, distance_m=0.5)
+    assert car.moves == [move(1.0, 0.0, 2.5)]
+
+
+def test_reversing_does_not_look_down(tools, car, vision):
+    use(tools.drive, distance_m=-0.3)
+    assert picar_tools.STANDING not in vision.questions
+
+
+def test_explore_turns_instead_of_driving_past_a_thing_in_its_way(tools, car, vision):
+    car.range_m = 2.0
+    vision.standing = [(0.0, 0.6, 0.3, 1.0)]
+    text = use(tools.explore, stops=2).content
+    assert car.moves[-1]["steering_deg"] != 0.0       # it turned
+    assert "Looking down, the camera saw box about" in text and "in the car's way" in text
+    assert vision.questions.count(picar_tools.STANDING) == 1   # asked once, before the drive it did not do
 
 
 def test_no_answer_from_picar_base(tools, car):
@@ -965,6 +1037,7 @@ BLUE = SimpleNamespace(height=1, width=1, encoding="rgb8", data=bytes([0, 0, 255
 ], ids=["look", "drive"])
 def test_a_picture_is_never_one_from_before_the_car_or_the_camera_moved(tools, car, call):
     car.image = RED
+    car.moving = False           # the view changes once, when the head moves (a drive looks down first)
     use(tools.look)              # the newest picture RAI holds is red
     car.stale_first = True       # and it hands that one out first after the next move
     car.next_image = BLUE        # after which the camera sees blue

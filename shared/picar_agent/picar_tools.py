@@ -51,8 +51,8 @@ from odometry import ahead_probe, novelty, turn_probe
 from moves import (CHECK_MOVED_M, ESTOP, MIN_MOVE_M, NO_ECHO, NO_FLOOR, NOT_MOVING, TURN_STUCK_MARK, Moves,
                    finished)
 from picture_log import PictureLog
-from picture_math import both, cut_out, floor_distance  # noqa: F401 (floor_distance: the tests too)
-from questions import (CLOSE_UP, DESCRIBE, FLOOR, FREER, IN_FRONT, LOCATE, NAME_CROP,  # noqa: F401
+from picture_math import both, cut_out, floor_distance, ground_point  # noqa: F401 (floor_distance: the tests too)
+from questions import (CLOSE_UP, DESCRIBE, FLOOR, FREER, IN_FRONT, LOCATE, NAME_CROP, STANDING,  # noqa: F401
                        NAME_IT, SAME, boxes_in, names_target, no_target, says_no, word_forms)
 from task_state import BACK_UP_M, TaskState
 
@@ -220,6 +220,17 @@ TURN_NUDGE = (" You have turned {n} times in a row without looking around: turni
               "(it drives around and looks at every stop).")
 
 
+# Before a forward drive the camera also looks down: at tilt 0 the floor within ~0.4 m of the bumper is below
+# the picture, and the distance sensor's beam is narrow, so a thing beside the path was seen by neither (the
+# twin's car drove its wheel into a cylinder there, 2026-11-29).
+DOWN_TILT_DEG = -30
+PATH_MARGIN_M = 0.04      # a thing this close beside the wheels' track counts as in the way
+PATH_KEEP_M = 0.1         # the drive stops this far short of it
+IN_THE_WAY = ("Did not move: looking down, the camera sees {what} on the floor about {d:.2f} m in front of the "
+              "car, in its way (ahead or beside its wheels), where the distance sensor does not see it. Turn "
+              "away from it, or back up {back:g} m (drive with distance_m {neg:g}) first.")
+
+
 # What ends exploring early: the car cannot or should not move on
 EXPLORE_ENDS = (ESTOP, NOT_MOVING.split(":")[0], TURN_STUCK_MARK, NO_ECHO.split(":")[0],
                 CAMERA_DOWN, "picar_base did not answer")
@@ -320,6 +331,34 @@ pan_deg 0 and tilt_deg 0 look straight ahead.""")
             seen.append((side, answer or "nothing clear", picture))
         client.point_camera(0, 0)
         return seen
+
+    def path_clear(label):
+        """What the camera, looking down, sees in the car's way: (how far the car can drive before it, what
+        it is); (inf, "") if nothing is in the way; None if the camera or the model gave no answer. The head
+        stays looking down: the next move looks ahead first."""
+        client.point_camera(0, DOWN_TILT_DEG)
+        try:
+            down = client.take_picture()
+        except CameraDown:
+            return None
+        answer = ask_about(down, STANDING, label, limit=1500, echo=False)
+        if not answer:
+            return None
+        band = car.width_m / 2 + PATH_MARGIN_M
+        nearest, what = math.inf, ""
+        for name, x1, _, x2, y2 in boxes_in(answer):
+            # where it touches the floor: its box's bottom edge, from its left to its right end
+            left = ground_point(y2, x1, DOWN_TILT_DEG, car.camera_height_m, car.camera_fov_deg)
+            right = ground_point(y2, x2, DOWN_TILT_DEG, car.camera_height_m, car.camera_fov_deg)
+            if left is None or right is None or right[1] < -band or left[1] > band:
+                continue   # far away (above the horizon), or clear of the wheels
+            ahead = max(0.0, left[0] - car.camera_to_front_m)
+            if ahead < nearest:
+                # the model copies the question's examples as its label ("furniture and chair legs, chair bases
+                # and wheels", real car 2026-11-29): the first of them will do
+                nearest, what = ahead, name.split(",")[0].strip() or "something"
+        print(f"\n[{label}: " + (f"{what} in the way about {nearest:.2f} m ahead]" if what else "nothing in the way]"))
+        return nearest - PATH_KEEP_M, what
 
     def free_floor_m(picture, label):
         """How far the floor straight ahead is empty, by the camera: the model's box of the empty floor,
@@ -425,8 +464,9 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
     def drive(distance_m: float, steering_deg: float = 0.0):
         return drive_car(distance_m, steering_deg)
 
-    def drive_car(distance_m, steering_deg=0.0, floor_m=None):
-        """drive's work. floor_m: how far the camera saw empty floor ahead, if that was just asked."""
+    def drive_car(distance_m, steering_deg=0.0, floor_m=None, clear=None):
+        """drive's work. floor_m: how far the camera saw empty floor ahead, clear: what path_clear said, if
+        they were just asked."""
         distance = clamp(distance_m, -car.max_drive_m, car.max_drive_m)
         steering = clamp(steering_deg, -car.max_steering_deg, car.max_steering_deg)
         client.require_camera()
@@ -444,6 +484,15 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
                 short = (f" The camera saw empty floor for only about {floor_m:.1f} m ahead, so the car drove"
                          f" at most {room:.2f} m.")
                 distance = room
+            clear = clear or path_clear("drive, looking down")
+            if clear is not None and clear[0] < MIN_MOVE_M:
+                client.look_ahead()
+                return picture_with_notes(IN_THE_WAY.format(what=clear[1], d=clear[0] + PATH_KEEP_M,
+                                                            back=BACK_UP_M, neg=-BACK_UP_M))
+            if clear is not None and clear[0] < distance:
+                short += (f" Looking down, the camera saw {clear[1]} about {clear[0] + PATH_KEEP_M:.2f} m ahead in"
+                          f" the car's way, so the car drove at most {clear[0]:.2f} m.")
+                distance = clear[0]
         driven, stop, blocked = move(distance, steering)
         if blocked and abs(driven) < MIN_MOVE_M:
             text = (f"Did not move: something is {task.blocked_m:.2f} m in front of the bumper,"
@@ -587,8 +636,16 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
                 room = ahead if floor_m is None else min(ahead, floor_m)   # no answer: the sensor alone
                 step = min(EXPLORE_STEP_M, room - EXPLORE_KEEP_M)
                 step = step if step >= EXPLORE_MIN_STEP_M else 0.0
+            clear = None     # what the camera, looking down, sees in the way (asked only before driving on)
+            if step:
+                clear = path_clear(f"explore, stop {n}, looking down")
+                if clear is not None and clear[0] < step:
+                    notes.append(f"Looking down, the camera saw {clear[1]} about {clear[0] + PATH_KEEP_M:.2f} m "
+                                 "ahead in the car's way.")
+                    step = clear[0] if clear[0] >= EXPLORE_MIN_STEP_M else 0.0
             if visits and not target:
-                visits[-1].update(range=ahead, floor=floor_m)
+                visits[-1].update(range=ahead, floor=floor_m,
+                                  in_the_way=(clear[1], clear[0] + PATH_KEEP_M) if clear and clear[1] else None)
             if n == stops:
                 break
             try:
@@ -601,7 +658,7 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
                     car.turn_deg_per_m)
                 blocked = 0 if step else blocked + 1
                 if way == "drive":
-                    text, _ = drive_car(step, floor_m=floor_m)
+                    text, _ = drive_car(step, floor_m=floor_m, clear=clear)
                     notes.append(f"Then drove on {step:.2g} m.")
                 else:
                     side, lead, turn_floor = check_turn_side(side, lead, pictures_now, floor_m, n)

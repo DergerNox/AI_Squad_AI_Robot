@@ -105,6 +105,7 @@ picar_agent:
     approach_step_m: 0.3
     length_m: 0.22
     width_m: 0.16             # across the wheels (estimate like the twin's 0.161: measure with a tape)
+    camera_to_front_m: 0.05   # the camera behind the bumper (estimate: measure)
     turn_deg_per_m: 200.0     # measure: heading change per metre at full steering
     head_deg_per_s: 150.0     # measure: how fast the camera head turns
     camera_height_m: 0.17

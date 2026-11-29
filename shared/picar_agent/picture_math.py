@@ -7,6 +7,7 @@ Boxes are (label, x1, y1, x2, y2) in fractions of the picture's width and height
 
 import base64
 import io
+import math
 
 import cv2
 import numpy as np
@@ -70,6 +71,21 @@ def turned_deg(before, after, fov_deg):
     if not match >= TURN_MATCH:
         return None
     return dx * fov_deg / a.shape[1]   # things move right in the picture when the car turns left
+
+
+def ground_point(row, column, tilt_deg, height_m, fov_deg, aspect=0.75):
+    """Where a point of the picture is on the floor: (metres ahead of the camera, metres to the right),
+    or None if that point is above the horizon. row, column: 0 to 1 from the top left; tilt_deg: the
+    camera's tilt (negative: looking down); height_m: the camera above the floor; fov_deg: the picture's
+    width in degrees; aspect: its height / width. A pinhole camera."""
+    half_w = math.tan(math.radians(fov_deg) / 2)
+    u, v = (column - 0.5) * 2 * half_w, (row - 0.5) * 2 * half_w * aspect   # v: down
+    down = math.radians(-tilt_deg)
+    sink = math.sin(down) + v * math.cos(down)    # how fast the ray drops per unit along it
+    if sink <= 1e-6:
+        return None
+    t = height_m / sink
+    return t * (math.cos(down) - v * math.sin(down)), t * u
 
 
 def nearest_boxes(boxes, where):
