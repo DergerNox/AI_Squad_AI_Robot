@@ -70,9 +70,14 @@ NO_TARGET = {"", "unknown", "anything", "something", "everything", "nothing", "o
              "view", "what i see", "what you see"}
 # Without "do not mention the camera" most answers started "from a low-angle robot car camera ..."
 # and the length limit cut off the things (real car, 2026-11-25); near/far helps the summary.
-DESCRIBE = ("This picture is from a small robot car's camera, close to the floor. Name the main things in it "
-            "with their colours, and for each whether it is near or far, in one short sentence. Do not "
-            "mention the camera, the picture or the car.")
+# A list, not a sentence: the code had to guess the things in a sentence ("a faint white", "the green
+# wall being closer than the yellow one"). On 24 car pictures the real model kept to the list every
+# time, 0.7-0.9 s each; a few names got plainer (the office chair: "black object") (2026-11-29).
+# Semicolons, not lines: the answers reach the tools on one line.
+DESCRIBE = ("This picture is from a small robot car's camera, close to the floor. List the main things in it, "
+            "each with its colour and whether it is near or far, separated by semicolons, like: red box, near; "
+            "white door, far. Do not list the floor, the walls or the ceiling, and do not mention the camera, "
+            "the picture or the car.")
 # Which way has more free floor? Asked about the pictures to the left and to the right, in both
 # orders: the real model on the explore run's pictures was right 9 of 10 times, while "is the
 # floor free?" got 5 of 10 (it said yes to a slipper and a wall right in front) (2026-11-25).

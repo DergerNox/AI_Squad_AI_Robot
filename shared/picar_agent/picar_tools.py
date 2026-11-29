@@ -111,7 +111,8 @@ def choose_way(pose, visited, step, freer, turn_deg_per_m):
     return "turn", side, f"The way ahead was not free and {why}"
 EXPLORE_TURN_DEG = 90     # else it turns this far, towards the side with more free floor (left if unsure)
 FLOOR_MIDDLE = (0.4, 0.6)  # a box of empty floor must reach across this part of the picture's width
-DESCRIBE_LIMIT = 200      # characters of a description (they are one short sentence)
+DESCRIBE_LIMIT = 300      # characters of a description (a list of things; the real car's longest was ~200)
+SIDES_JOIN = " | "        # between the descriptions of one stop: the things in one are separated by ";"
 SEEN_LIMIT = 300          # characters of the fact explore saves for later tasks
 # Where a description's things end: "a white bed with a beige sheet is far, while a blue box ..."
 # Where a thing's name ends and the rest of its clause starts: "a distant gray wall stretches across the
@@ -150,7 +151,8 @@ def main_things(description):
         thing = re.sub(rf"(?:,?\s+{WHERE_WORDS})+$", "", thing).strip(" .,")
         words = thing.lower().split()
         if (thing and thing not in ("nothing clear",) and words[0] not in CLAUSE_WORDS
-                and any(word not in ARTICLES for word in words)):
+                and any(word not in ARTICLES for word in words)
+                and not re.fullmatch(WHERE_WORDS, thing.lower())):   # "no discernible objects; near"
             things.append(thing)
     return things
 
@@ -361,7 +363,7 @@ pan_deg 0 and tilt_deg 0 look straight ahead.""")
         task.turns = 0
         target = target.strip().lower()
         if no_target(target):
-            seen = "; ".join(f"{side}: {words}" for side, words, _ in describe_around())
+            seen = SIDES_JOIN.join(f"{side}: {words}" for side, words, _ in describe_around())
             text = ("No target was named, so the camera described what it sees: " + seen
                     + ". Do not drive: answer the user now, starting with DONE, with what you saw.")
             return text, client.take_picture()
@@ -552,6 +554,7 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
             return (f"You already reached the {target}. Do not look for it again: look for the next"
                     f" target.{task.status_note()}", client.take_picture())
         notes, ended = [], ""
+        descriptions = []   # what the camera saw, for the things seen
         visits = []   # every stop, for the report: how the car got there, readings, the pictures
         visited = []  # where it stopped, by its own odometry
         blocked = 0   # stops in a row with no way ahead
@@ -574,7 +577,8 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
                 seen = describe_around(f"explore, stop {n}, ")
                 since = max((i for i, note in enumerate(notes) if note.startswith("Stop ")), default=-1) + 1
                 visits.append({"how": " ".join(notes[since:]) or "Where it started.", "seen": seen})
-                notes.append(f"Stop {n}: " + "; ".join(f"{side}: {words}" for side, words, _ in seen) + ".")
+                notes.append(f"Stop {n}: " + SIDES_JOIN.join(f"{side}: {words}" for side, words, _ in seen) + ".")
+                descriptions += [words for _, words, _ in seen]
             ahead = client.range_ahead()
             floor_m = None   # how far the camera sees empty floor ahead (asked only when the sensor says free)
             step = 0.0       # how far to drive on: what both the sensor and the camera leave free
@@ -623,7 +627,7 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
             text = (f"Explored from {stopped_at} stops looking for the {target}: not seen. " + " ".join(notes)
                     + ended + f" Finish with DONE and tell the user you could not find the {target}.")
             return text + task.status_note(), client.take_picture()
-        things = keep_seen(notes)
+        things = keep_seen(descriptions)
         path = report.write(task_text["now"], started, visits, things, ended.replace(" It stopped exploring early: ", ""))
         if path:
             print(f"\n[explore report: {path}]")
@@ -647,11 +651,10 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
             return other, (f"{lead}; but the camera saw only about {here:.1f} m of empty floor to the {side}"), floor_m
         return side, (f"{lead}; the camera saw little empty floor on either side"), 0.0
 
-    def keep_seen(notes):
+    def keep_seen(descriptions):
         """Save what exploring saw as one fact for later tasks: the AI was asked to, wrote "I remember
         ..." in its answer and never called remember (real car, 2026-11-25). Returns the things."""
-        things = things_seen(description for note in notes for description in
-                             re.findall(r"(?:ahead|to the left|to the right): ([^;]+?)(?:;|\.$)", note))
+        things = things_seen(descriptions)
         if things:
             day = datetime.fromtimestamp((clock or time).time()).strftime("%Y-%m-%d")
             keep_fact(f"Seen while exploring on {day}: " + ", ".join(things))

@@ -1020,8 +1020,9 @@ def test_look_around_without_a_real_target_describes_and_does_not_drive(tools, c
     text = use(tools.look_around, target=target).content
     assert car.looks == [(0.0, 0.0), (45.0, 0.0), (-45.0, 0.0), (0.0, 0.0)]
     assert car.moves == []
-    assert vision.questions[0] == picar_tools.DESCRIBE and "Do not mention the camera" in vision.questions[0]
-    assert ("ahead: a red stick on a blanket; to the left: a wooden wall; to the right: a plastic bag"
+    assert vision.questions[0] == picar_tools.DESCRIBE and "do not mention the camera" in vision.questions[0]
+    assert "separated by semicolons" in vision.questions[0]   # a list: the things in it need no guessing
+    assert ("ahead: a red stick on a blanket | to the left: a wooden wall | to the right: a plastic bag"
             in text)
     assert text.endswith("Do not drive: answer the user now, starting with DONE, with what you saw.")
 
@@ -1232,8 +1233,8 @@ def test_explore_looks_around_at_every_stop_and_drives_on_where_free(tools, car,
     vision.answers = ["a white bed", "a desk", "a door", "a red box", "a wall", "a chair"]
     text = use(tools.explore, stops=2).content
     assert car.moves == [move(1.0, 0.0, 0.5 / 0.2)]          # between the two stops only
-    assert ("Stop 1: ahead: a white bed; to the left: a desk; to the right: a door. Then drove on 0.5 m. "
-            "Stop 2: ahead: a red box; to the left: a wall; to the right: a chair.") in text
+    assert ("Stop 1: ahead: a white bed | to the left: a desk | to the right: a door. Then drove on 0.5 m. "
+            "Stop 2: ahead: a red box | to the left: a wall | to the right: a chair.") in text
     assert "answer the user, starting with DONE, with a short summary" in text
     assert sum(q == picar_tools.DESCRIBE for q in vision.questions) == 6
 
@@ -1415,6 +1416,23 @@ def test_the_corner_runs_descriptions_list_each_thing_once():
         "a translucent white plastic bag", "a brown cardboard box", "a white door", "a white cord",
         "a single black wire", "tangled white and black wires", "a black croc with white fur lining",
         "a white radiator"]
+
+
+def test_lists_from_the_list_question_give_their_things():
+    # the real model's answers to the list question on the car's pictures (2026-11-29)
+    assert picar_tools.things_seen([
+        "white bed frame, far; blue can, near; black object, near; brown object, near",
+        "wooden dresser, near; black shoe with white trim, near; black cord, near",
+        "no discernible objects; near",
+        "white cable, near; green wall, near; brown baseboard, near",
+        "blue can, near; black cable, near; black object, near"]) == [
+        "white bed frame", "blue can", "wooden dresser", "black shoe with white trim", "black cord", "white cable"]
+
+
+def test_explore_saves_every_thing_of_a_list_not_only_the_first(tools, car, vision):
+    vision.answers = ["red box, near; blue chair, far", "white door, far; green plant, near", "black bag, near"]
+    use(tools.explore, stops=1)
+    assert picar_tools.load_memory()[-1].endswith(": red box, blue chair, white door, green plant, black bag")
 
 
 def test_the_cars_descriptions_list_only_the_things_each_once():

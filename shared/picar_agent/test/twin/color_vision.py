@@ -85,8 +85,9 @@ def freer(first, second):
 
 
 def describe(b64):
-    """picar_tools' DESCRIBE question, in the real model's way: "a red box is near, while white walls
-    are far". Near: the thing reaches below 80 % of the picture's height (about 0.6 m)."""
+    """picar_tools' DESCRIBE question, in the real model's way: "red box, near; white wall, far" (walls
+    too: the real model lists them now and then). Near: the thing reaches below 80 % of the picture's
+    height (about 0.6 m)."""
     px = pixels(b64)
     height = px.shape[0]
     things = []
@@ -94,10 +95,9 @@ def describe(b64):
         mask = is_colour(px[..., 0], px[..., 1], px[..., 2])
         if mask.sum() >= 40:
             bottom = (np.where(mask.any(axis=1))[0].max() + 1) / height
-            things.append(f"a {TWIN_OBJECTS[colour]} is {'near' if bottom >= 0.8 else 'far'}")
-    wall_near = floor_top(px) >= 0.8
-    walls = "a white wall is near" if wall_near else "white walls are far"
-    return (", and ".join(things) + ", while " + walls) if things else walls
+            things.append(f"{TWIN_OBJECTS[colour]}, {'near' if bottom >= 0.8 else 'far'}")
+    things.append(f"white wall, {'near' if floor_top(px) >= 0.8 else 'far'}")
+    return "; ".join(things)
 
 
 def answer(question, images):

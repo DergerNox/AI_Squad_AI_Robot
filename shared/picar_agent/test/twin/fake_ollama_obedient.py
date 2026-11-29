@@ -29,7 +29,7 @@ def decide(messages):
     if any(words in task for words in EXPLORE_WORDS):   # "drive around and tell me what you see"
         if not tool_texts:
             return call("explore", stops=int(os.environ.get("FAKE_EXPLORE_STOPS", "4")))
-        seen = re.findall(r"(?:ahead|to the left|to the right): ([^;.]+)", last)
+        seen = re.findall(r"(?:ahead|to the left|to the right): ([^|.]+)", last)
         return {"content": "DONE. I drove around and saw: " + "; ".join(dict.fromkeys(seen))[:300]}
     target = TARGETS[state["i"]]
     nxt = TARGETS[state["i"] + 1] if state["i"] + 1 < len(TARGETS) else ""
