@@ -178,8 +178,11 @@ class ExploreReport:
                 reading = stop["range"]
                 facts.append("distance sensor: nothing within 4 m" if reading == float("inf")
                              else f"distance sensor: {reading:.2f} m ahead")
-            if stop.get("floor") is not None:
-                facts.append(f"camera: about {stop['floor']:.1f} m of empty floor ahead")
+            floors = ([f"{stop['floor']:.1f} m ahead"] if stop.get("floor") is not None else []) + [
+                f"{metres:.1f} m to the {side}" for side, metres in (stop.get("sides") or {}).items()
+                if metres is not None]
+            if floors:
+                facts.append("camera: empty floor about " + ", ".join(floors))
             if stop.get("in_the_way"):
                 what, metres = stop["in_the_way"]
                 facts.append(f"looking down: {what} {metres:.2f} m ahead, in the way")

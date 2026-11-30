@@ -47,6 +47,9 @@ class TaskState:
     # the task started (m), heading (degrees, positive = left)
     pose: tuple = (0.0, 0.0, 0.0)
     turns: int = 0            # turn calls in a row without looking (look, look_around, explore, approach)
+    # The last look_around that did not see its target: (target, pose, {pan: picture}). explore looks
+    # for the same target from the same place with these pictures instead of asking again.
+    last_search: tuple = None
     # The first sighting of each target ({target: FirstSight}), to compare later ones with.
     # Kept only in memory, and only until the target is reached or the task ends.
     first_seen: dict = field(default_factory=dict)
@@ -60,6 +63,7 @@ class TaskState:
         self.last_move_m = 0.0
         self.pose = (0.0, 0.0, 0.0)
         self.turns = 0
+        self.last_search = None
         self.leave_spot()
 
     def leave_spot(self):
@@ -87,9 +91,12 @@ class TaskState:
             note += (f" The camera shows the {self.close_by_camera} right in front of the car: you have"
                      f" arrived, call reached now.")
         elif self.blocked_m is not None:
-            target = f"the {self.target_now()}" if self.target_now() else "your target"
+            target = self.target_now()
             note += " The car is stopped right in front of something and cannot drive forward."
             if self.seen:
                 note += f' The camera check says: "{self.seen}".'
-            note += f" If that is {target}, you have arrived: call reached now. If not, back up or turn."
+            if target and target not in self.reached:
+                note += f" If that is the {target}, you have arrived: call reached now. If not, back up or turn."
+            else:   # no target: "If that is your target" made the AI take a plastic bag for one (real car, 2026-11-30)
+                note += " Back up or turn."
         return note

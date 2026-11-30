@@ -51,7 +51,7 @@ from odometry import ahead_probe, novelty, turn_probe
 from moves import (CHECK_MOVED_M, ESTOP, MIN_MOVE_M, NO_ECHO, NO_FLOOR, NOT_MOVING, TURN_STUCK_MARK, Moves,
                    finished)
 from picture_log import PictureLog
-from picture_math import both, cut_out, floor_distance, ground_point  # noqa: F401 (floor_distance: the tests too)
+from picture_math import both, covered, cut_out, floor_distance, ground_point  # noqa: F401 (floor_distance: the tests too)
 from questions import (CLOSE_UP, DESCRIBE, FLOOR, FREER, IN_FRONT, LOCATE, NAME_CROP, STANDING,  # noqa: F401
                        NAME_IT, SAME, boxes_in, names_target, no_target, says_no, word_forms)
 from task_state import BACK_UP_M, TaskState
@@ -82,27 +82,54 @@ EXPLORE_SIDE_M = 0.6
 # From this many stops in a row with no way ahead, a turn backs out first: forward turns only went deeper
 # into the corner by the door (real car, 2026-11-29: three right turns, from the door to the cables)
 EXPLORE_CORNER_STOPS = 2
+# Before every move explore compares the three ways it has just looked (Ferenc, 2026-11-30: "before each
+# move look around where is best to go"): the empty floor the camera sees ahead, to the left and to the
+# right, with the distance sensor ahead and where it has been. Until then it drove on whenever the way
+# ahead was free, and looked at the sides only when it was not. While the way ahead is free, a side
+# must show this much more empty floor to go there instead (the floor tables end at 1.5-1.9 m: open
+# floor everywhere is a tie, and ahead wins).
+EXPLORE_BETTER_M = 0.4
 
 
-def choose_way(pose, visited, step, freer, turn_deg_per_m):
-    """Where explore goes from a stop: ("drive", "", "") on ahead, or ("turn", side, why).
+def choose_way(pose, visited, step, freer, turn_deg_per_m, rooms=None, side_deg=45.0):
+    """Where explore goes from a stop: ("drive", "", "") on ahead; ("side", side, why): turn towards that
+    side by side_deg, the angle its picture was taken at, and drive on into the floor seen there; or
+    ("turn", side, why): turn EXPLORE_TURN_DEG that way.
     pose: its odometry; visited: where it stopped; step: how far the way ahead is free to drive (0:
-    not free); freer(): asks the camera which side has more free floor ("left", "right" or "")."""
+    not free); freer(): asks the camera which side has more free floor ("left", "right" or "");
+    rooms: the empty floor the camera saw {"ahead", "left", "right"} in metres (ahead: within the
+    sensor's reading too; None or missing: no answer)."""
+    rooms = rooms or {}
     away = {side: novelty(turn_probe(pose, angle, turn_deg_per_m, EXPLORE_PROBE_M), visited)
             for side, angle in (("left", EXPLORE_TURN_DEG), ("right", -EXPLORE_TURN_DEG))}
     newest = max(away, key=away.get)
+    floor = {side: rooms.get(side) for side in ("left", "right")}
     if step:
+        here = rooms.get("ahead")
+        veer = {side: novelty(turn_probe(pose, angle, turn_deg_per_m, EXPLORE_PROBE_M), visited)
+                for side, angle in (("left", side_deg), ("right", -side_deg))}
+        better = [side for side, m in floor.items() if m is not None and here is not None
+                  and m >= max(here + EXPLORE_BETTER_M, EXPLORE_SIDE_M) and veer[side] >= EXPLORE_VISITED_M]
+        if better:
+            side = max(better, key=lambda s: (floor[s], s == "left"))
+            return "side", side, (f"The camera saw more empty floor to the {side} (about {floor[side]:.1f} m) "
+                                  f"than ahead (about {here:.1f} m)")
         ahead = novelty(ahead_probe(pose, step + EXPLORE_PROBE_M), visited)
         if not ahead < EXPLORE_VISITED_M <= away[newest]:
             return "drive", "", ""
         return "turn", newest, "The way ahead was free but leads back to where it has been"
-    side = freer()
+    if None not in floor.values() and abs(floor["left"] - floor["right"]) >= EXPLORE_TIE_M:
+        side = max(floor, key=floor.get)   # measured: no need to ask which side looks freer
+        why = f"the camera saw more empty floor to the {side}"
+    else:
+        side = freer()
+        why = f"the {side} side looked freer"
     other = {"left": "right", "right": "left"}.get(side, "")
     if side and away[side] < EXPLORE_VISITED_M <= away[other]:
-        why = f"the {side} side looked freer, but it leads back to where it has been"
+        why = f"{why}, but it leads back to where it has been"
         side = other
     elif side:
-        why = f"the {side} side looked freer"
+        pass
     elif abs(away["left"] - away["right"]) >= EXPLORE_TIE_M:
         side = newest
         why = f"it was not clear which side was freer, and the {side} side leads away from where it has been"
@@ -111,6 +138,9 @@ def choose_way(pose, visited, step, freer, turn_deg_per_m):
     return "turn", side, f"The way ahead was not free and {why}"
 EXPLORE_TURN_DEG = 90     # else it turns this far, towards the side with more free floor (left if unsure)
 FLOOR_MIDDLE = (0.4, 0.6)  # a box of empty floor must reach across this part of the picture's width
+# ... and start below this far down the picture: at tilt 0 the floor ends at the horizon, about 40 % down on
+# the real car (its floor table), 50 % in the twin; a box from higher up is not of the floor
+FLOOR_TOP_MIN = 0.3
 DESCRIBE_LIMIT = 300      # characters of a description (a list of things; the real car's longest was ~200)
 SIDES_JOIN = " | "        # between the descriptions of one stop: the things in one are separated by ";"
 SEEN_LIMIT = 300          # characters of the fact explore saves for later tasks
@@ -375,10 +405,13 @@ pan_deg 0 and tilt_deg 0 look straight ahead.""")
         # right in front of the lens the model boxed a corner of floor at the far right (real pictures,
         # 2026-11-25).
         boxes = [b for b in boxes_in(answer) if b[1] <= FLOOR_MIDDLE[0] and b[3] >= FLOOR_MIDDLE[1]]
-        if not boxes:
-            print(f"\n[{label}: no empty floor]")
+        _, _, top, _, _ = max(boxes, key=lambda b: (b[3] - b[1]) * (b[4] - b[2])) if boxes else (0, 0, 1.0, 0, 0)
+        if not boxes or top < FLOOR_TOP_MIN:
+            # A box up into the top of the picture is not floor: with the camera pressed against a plastic bag
+            # the model boxed the whole picture, "empty floor up to 0 %" (real car, 2026-11-30)
+            print(f"\n[{label}: no empty floor" + (f" (its box reached {top:.0%} of the picture: not floor)]"
+                                                   if boxes else "]"))
             return 0.0
-        _, _, top, _, _ = max(boxes, key=lambda b: (b[3] - b[1]) * (b[4] - b[2]))
         free = floor_distance(car.floor, top)
         print(f"\n[{label}: empty floor up to {top:.0%} of the picture, about {free:.2f} m]")
         return free
@@ -420,14 +453,14 @@ pan_deg 0 and tilt_deg 0 look straight ahead.""")
         looked = ", ".join(str(p) for p in shots)
         task.misses = 0 if seen else task.misses + 1
         if not seen:
-            # Without an end the AI turned and looked for minutes (real car, 2026-11-17): after
-            # a full circle (three looks, two turns of 120) explore, then give up
+            # Without an end the AI turned and looked for minutes (real car, 2026-11-17). Until 2026-11-30
+            # the next step was a blind turn of 120; now explore, which looks around before every move
+            # (Ferenc: "or if it can't see the goal"). After explore has searched, give up.
             text = f"Looked around for the {target} with the camera at pan {looked}: not seen."
-            if task.misses < 3:
-                text += " It may be behind the car: turn 120 and call look_around again."
-            elif task.misses == 3:
-                text += (f" You have now looked all the way around. Call explore with target \"{target}\":"
-                         " it drives around the room and looks for it at every stop.")
+            task.last_search = (target, task.pose, shots)
+            if task.misses < 4:
+                text += (f" Call explore with target \"{target}\": before every move it looks around for the best"
+                         f" way to go, and it looks for the {target} at every stop.")
             else:
                 text += (f" It is not anywhere around the car: finish with DONE and tell the user you"
                          f" could not find the {target}.")
@@ -586,10 +619,11 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
     @tool(response_format="content_and_artifact")
     def explore(stops: int = EXPLORE_STEPS, target: str = ""):
         """Drive around and see what is there. At each stop the camera looks ahead, to the left
-        and to the right; between stops the car drives on up to 0.5 m where the way ahead is free,
-        or turns 90 degrees towards the freer side where it is not. You get what the camera saw at
-        every stop. With a target, it looks for that target at every stop instead, and stops as
-        soon as it sees it.
+        and to the right, and before every move it compares the empty floor it saw there: it drives
+        on up to 0.5 m ahead, or turns towards a side with much more empty floor and drives on
+        there, or, where the way ahead is not free, turns 90 degrees towards the freer side. You get
+        what the camera saw at every stop. With a target, it looks for that target at every stop
+        instead, and stops as soon as it sees it.
 
         stops: how many places to look from, 1 to 8 (4 if the user did not say).
         target: what to look for, for example "red ball"; "" to just see what is there.
@@ -611,35 +645,67 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
         visits = []   # every stop, for the report: how the car got there, readings, the pictures
         visited = []  # where it stopped, by its own odometry
         blocked = 0   # stops in a row with no way ahead
+        was_covered = False   # the camera saw nothing clear at the stop before, and the car backed up
         started = datetime.fromtimestamp((clock or time).time())
         for n in range(1, stops + 1):
             visited.append(task.pose[:2])
             if target:   # looking for the target here
                 task.searched = target
-                shots, found = search_here(target, f"explore, stop {n}, ")
+                last = task.last_search
+                if n == 1 and last and last[0] == target and last[1] == task.pose:
+                    shots, found = last[2], []   # look_around has just looked here and not seen it
+                else:
+                    shots, found = search_here(target, f"explore, stop {n}, ")
                 if found:
                     pan, where = min(found, key=lambda s: s[1] in ("left", "right"))
                     task.misses = 0
                     return (f"Explored for the {target}: at stop {n} it was {found_text(pan, where)}"
                             + task.status_note(), shots[pan])
-                # the pictures furthest to each side, for choosing where to turn
-                seen = [("ahead", "", shots[0]), ("to the left", "", shots[max(shots)]),
-                        ("to the right", "", shots[min(shots)])]
+                # for choosing where to go: the pictures nearest 45 degrees to each side, as describe_around
+                # takes them (the twin's at 90 show mostly the car's own wheel and body: "no empty floor")
+                left = min((p for p in shots if p > 0), key=lambda p: abs(p - DESCRIBE_PANS[1][0]))
+                right = min((p for p in shots if p < 0), key=lambda p: abs(p - DESCRIBE_PANS[2][0]))
+                side_deg = float(left)
+                seen = [("ahead", "", shots[0]), ("to the left", "", shots[left]), ("to the right", "", shots[right])]
                 notes.append(f"Stop {n}: not seen.")
             else:
+                side_deg = min(float(DESCRIBE_PANS[1][0]), car.max_pan_deg)   # where describe_around looked
                 seen = describe_around(f"explore, stop {n}, ")
                 since = max((i for i, note in enumerate(notes) if note.startswith("Stop ")), default=-1) + 1
                 visits.append({"how": " ".join(notes[since:]) or "Where it started.", "seen": seen})
                 notes.append(f"Stop {n}: " + SIDES_JOIN.join(f"{side}: {words}" for side, words, _ in seen) + ".")
+            ahead, floor_m, step = way_ahead(seen[0][2], f"explore, stop {n}, ") if n < stops else (
+                client.range_ahead(), None, 0.0)
+            blind = False
+            if n < stops and covered(seen[0][2]):
+                # Pressed into a plastic bag the camera saw nothing, and explore went on judging the floor and
+                # driving by pictures of the bag (real car, 2026-11-30): back out once; still nothing: stop.
+                # Nothing clear AND no empty floor: the twin's flat walls look like nothing clear even 1.5 m
+                # away (2026-11-30), with the floor below them.
+                if floor_m is None:
+                    floor_m = free_floor_m(seen[0][2], f"explore, stop {n}, free floor ahead")
+                blind = floor_m == 0.0
+            if blind:
+                if was_covered:
+                    ended = (" It stopped exploring early: the camera still saw nothing clear after backing up"
+                             " (something may cover it or be right against it).")
+                    break
+                text, _ = drive_car(-BACK_UP_M)
+                notes.append("The camera saw nothing clear ahead (something covers it or is right against it), so it"
+                             f" backed up {BACK_UP_M:g} m.")
+                was_covered = True
+                if any(end in text for end in EXPLORE_ENDS):
+                    ended = f" It stopped exploring early: {text}"
+                    break
+                continue
+            was_covered = False
+            if not target:
                 descriptions += [words for _, words, _ in seen]
-            ahead = client.range_ahead()
-            floor_m = None   # how far the camera sees empty floor ahead (asked only when the sensor says free)
-            step = 0.0       # how far to drive on: what both the sensor and the camera leave free
-            if n < stops and ahead is not None and ahead - EXPLORE_KEEP_M >= EXPLORE_MIN_STEP_M:
-                floor_m = free_floor_m(seen[0][2], f"explore, stop {n}, free floor ahead")
-                room = ahead if floor_m is None else min(ahead, floor_m)   # no answer: the sensor alone
-                step = min(EXPLORE_STEP_M, room - EXPLORE_KEEP_M)
-                step = step if step >= EXPLORE_MIN_STEP_M else 0.0
+            # where is best to go: the empty floor to each side too, before every move
+            rooms = {"ahead": None if not step else ahead if floor_m is None else min(ahead, floor_m)}
+            if n < stops:
+                for side, _, picture in seen[1:]:
+                    rooms[side.split()[-1]] = free_floor_m(picture, f"explore, stop {n}, free floor {side}")
             clear = None     # what the camera, looking down, sees in the way (asked only before driving on)
             if step:
                 clear = path_clear(f"explore, stop {n}, looking down")
@@ -648,7 +714,7 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
                                  "ahead in the car's way.")
                     step = clear[0] if clear[0] >= EXPLORE_MIN_STEP_M else 0.0
             if visits and not target:
-                visits[-1].update(range=ahead, floor=floor_m,
+                visits[-1].update(range=ahead, floor=floor_m, sides={s: rooms.get(s) for s in ("left", "right")},
                                   in_the_way=(clear[1], clear[0] + PATH_KEEP_M) if clear and clear[1] else None)
             if n == stops:
                 break
@@ -659,13 +725,30 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
                 way, side, lead = choose_way(
                     task.pose, visited, step, lambda: freer_side(pictures_now["to the left"], pictures_now["to the right"],
                                                                  f"explore, stop {n}, which side is freer"),
-                    car.turn_deg_per_m)
-                blocked = 0 if step else blocked + 1
+                    car.turn_deg_per_m, rooms, side_deg)
+                blocked = 0 if step or way == "side" else blocked + 1
                 if way == "drive":
                     text, _ = drive_car(step, floor_m=floor_m, clear=clear)
                     notes.append(f"Then drove on {step:.2g} m.")
+                elif way == "side":
+                    # Towards the floor the camera saw on that side; the way ahead is free, so a forward turn
+                    text, after, backed = turn_car(side_deg if side == "left" else -side_deg, floor_m)
+                    notes.append(f"{lead}, so it turned {side_deg:.0f} degrees {side}"
+                                 + (", reversing first." if backed else "."))
+                    if TURN_STUCK_MARK in text and not backed:
+                        text, _ = drive_car(-BACK_UP_M)
+                        notes.append(f"The turn was blocked by something the distance sensor does not hear, so "
+                                     f"it backed up {BACK_UP_M:g} m.")
+                    elif not any(end in text for end in EXPLORE_ENDS):
+                        _, floor_now, step_now = way_ahead(after, f"explore, stop {n}, after the turn, ")
+                        clear_now = path_clear(f"explore, stop {n}, after the turn, looking down") if step_now else None
+                        if clear_now is not None and clear_now[0] < step_now:
+                            step_now = clear_now[0] if clear_now[0] >= EXPLORE_MIN_STEP_M else 0.0
+                        if step_now:
+                            text, _ = drive_car(step_now, floor_m=floor_now, clear=clear_now)
+                            notes.append(f"Then drove on {step_now:.2g} m.")
                 else:
-                    side, lead, turn_floor = check_turn_side(side, lead, pictures_now, floor_m, n)
+                    side, lead, turn_floor = check_turn_side(side, lead, rooms, floor_m)
                     if blocked >= EXPLORE_CORNER_STOPS and turn_floor != 0.0:
                         turn_floor = 0.0   # tells the turn to back out first (unless it has just backed up)
                         lead += "; there was no way ahead at the stop before either"
@@ -699,15 +782,28 @@ steering_deg: -{car.max_steering_deg:.0f} to {car.max_steering_deg:.0f}, positiv
                 " a short summary of what you saw (the main things and where, not every detail).")
         return text + task.status_note(), client.take_picture()
 
-    def check_turn_side(side, lead, pictures_now, floor_m, n):
-        """The side to turn to, why, and the floor ahead to tell the turn: the camera checks the empty floor
-        on the side the turn sweeps into; tight -> the other side if that has room; both tight -> it backs
-        out first (the turn reverses first when told there is no floor ahead)."""
+    def way_ahead(picture, label):
+        """How far explore can drive on from here: the distance reading, the camera's empty floor ahead
+        (asked only when the sensor leaves room; None: not asked or no answer) and the step: what both
+        leave free, keeping EXPLORE_KEEP_M for a turn after it (0: not free)."""
+        reading = client.range_ahead()
+        floor_m, step = None, 0.0
+        if reading is not None and reading - EXPLORE_KEEP_M >= EXPLORE_MIN_STEP_M:
+            floor_m = free_floor_m(picture, f"{label}free floor ahead")
+            room = reading if floor_m is None else min(reading, floor_m)   # no answer: the sensor alone
+            step = min(EXPLORE_STEP_M, room - EXPLORE_KEEP_M)
+            step = step if step >= EXPLORE_MIN_STEP_M else 0.0
+        return reading, floor_m, step
+
+    def check_turn_side(side, lead, rooms, floor_m):
+        """The side to turn to, why, and the floor ahead to tell the turn: the empty floor the camera saw on
+        the side the turn sweeps into (rooms, asked at the stop); tight -> the other side if that has room;
+        both tight -> it backs out first (the turn reverses first when told there is no floor ahead)."""
         other = "right" if side == "left" else "left"
-        here = free_floor_m(pictures_now[f"to the {side}"], f"explore, stop {n}, free floor to the {side}")
+        here = rooms.get(side)
         if here is None or here >= EXPLORE_SIDE_M:
             return side, lead, floor_m
-        there = free_floor_m(pictures_now[f"to the {other}"], f"explore, stop {n}, free floor to the {other}")
+        there = rooms.get(other)
         if there is not None and there >= EXPLORE_SIDE_M:
             return other, (f"{lead}; but the camera saw only about {here:.1f} m of empty floor to the {side}"), floor_m
         return side, (f"{lead}; the camera saw little empty floor on either side"), 0.0

@@ -73,6 +73,29 @@ def turned_deg(before, after, fov_deg):
     return dx * fov_deg / a.shape[1]   # things move right in the picture when the car turns left
 
 
+# A picture with no sharp edges and little contrast: the camera sees nothing clear. Pressed into a plastic bag
+# the real car's pictures had 6.1-8.4 and 16-22; none of 588 other real pictures had both below these (the
+# nearest, 9.2 and 5.2, was a black close-up of fur: as good as covered) (2026-11-30)
+COVERED_EDGES = 10.0      # the variance of the grey Laplacian of a 160 x 120 copy
+COVERED_CONTRAST = 25.0   # the grey levels' standard deviation
+# ... or nearly black: under the office chair the pictures averaged 1.4-3.7 of 255 and the noise in the dark
+# made edges of 10.5-12.6 (real car, 2026-11-30). Of 617 real pictures all 15 below 6 were under furniture or
+# pressed into black fur; the next darkest (8 and up) were dim but clear.
+COVERED_DARK = 6.0        # the mean grey level
+
+
+def covered(picture):
+    """Whether the camera sees nothing clear (something covers it or is right against it, or it is dark
+    under furniture); False for a picture too small to tell (under 32 pixels a side)."""
+    image = image_of(picture, "L")
+    if min(image.size) < 32:
+        return False
+    grey = np.asarray(image.resize((160, 120), Image.BOX), dtype=np.float32)
+    if float(grey.mean()) < COVERED_DARK:
+        return True
+    return float(cv2.Laplacian(grey, cv2.CV_32F).var()) < COVERED_EDGES and float(grey.std()) < COVERED_CONTRAST
+
+
 def ground_point(row, column, tilt_deg, height_m, fov_deg, aspect=0.75):
     """Where a point of the picture is on the floor: (metres ahead of the camera, metres to the right),
     or None if that point is above the horizon. row, column: 0 to 1 from the top left; tilt_deg: the

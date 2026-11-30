@@ -452,6 +452,9 @@ def test_blocked_drive_says_it_did_not_move_and_asks_the_camera_once(tools, car,
     assert "You have tried 2 times." in third
     checks = [q for q in vision.questions if q.startswith(picar_tools.IN_FRONT)]
     assert len(checks) == 1   # the car has not moved since, so it is the same thing
+    # no target: no "if that is your target" (real car, 2026-11-30: the AI took a plastic bag for one)
+    assert "target" not in third and third.endswith("cannot drive forward. The camera check says: \"white wall\"."
+                                                   " Back up or turn.")
 
 
 def test_the_camera_check_names_the_target_being_searched(tools, car, vision):
@@ -493,6 +496,14 @@ def test_drive_does_not_move_where_the_camera_sees_no_empty_floor(tools, car, vi
     assert car.moves == []
     assert text.startswith("Did not move: the camera sees no empty floor in front of the car")
     assert "back up 0.2 m (drive with distance_m -0.2), then turn." in text
+
+
+def test_a_floor_box_up_into_the_top_of_the_picture_is_not_floor(tools, car, vision):
+    # the camera pressed against a plastic bag: the model boxed the whole picture as "empty floor" (real car,
+    # 2026-11-30)
+    vision.floor_top = [0.0]
+    text = use(tools.drive, distance_m=0.5).content
+    assert car.moves == [] and text.startswith("Did not move: the camera sees no empty floor")
 
 
 def test_drive_stops_short_of_what_the_camera_sees_on_the_floor(tools, car, vision):
@@ -1087,7 +1098,9 @@ def test_look_around_not_seen(tools, car, vision):
     vision.answers = ["no, it is not on the left", "none", "nothing", "not here", "no"]
     text = use(tools.look_around, target="red box").content
     assert "with the camera at pan 0, 45, -45, 90, -90: not seen" in text
-    assert "turn 120 and call look_around again" in text
+    # until 2026-11-30 a blind "turn 120 and call look_around again"
+    assert ('Call explore with target "red box": before every move it looks around for the best way to go, and '
+            "it looks for the red box at every stop.") in text
     assert car.looks[-1] == (0.0, 0.0)
 
 
@@ -1179,12 +1192,10 @@ def test_look_around_stays_within_the_heads_range(car, vision):
     assert [pan for pan, _ in car.looks] == [0.0, 50.0, -50.0, 0.0]
 
 
-def test_a_search_ends_after_a_full_circle_and_open_space(tools, car, vision):
+def test_a_search_ends_after_explore_or_four_looks(tools, car, vision):
     # the AI turned and looked for minutes for a "white bed" it never found (real car, 2026-11-17)
     texts = [use(tools.look_around, target="red box").content for _ in range(4)]
-    assert "turn 120 and call look_around again" in texts[0] and "turn 120" in texts[1]
-    # then explore looks for it while driving around (before 2026-11-25: one blind drive into open space)
-    assert 'looked all the way around. Call explore with target "red box"' in texts[2]
+    assert all('Call explore with target "red box"' in t for t in texts[:3])
     assert "finish with DONE and tell the user you could not find the red box" in texts[3]
 
 
@@ -1193,10 +1204,10 @@ def test_finding_the_target_or_searching_another_starts_the_count_again(tools, c
     use(tools.look_around, target="red box")
     vision.answers = ["middle"]
     use(tools.look_around, target="red box")           # found
-    texts = [use(tools.look_around, target="red box").content for _ in range(2)]
-    assert all("turn 120" in t for t in texts)
+    texts = [use(tools.look_around, target="red box").content for _ in range(3)]
+    assert all("Call explore" in t for t in texts)
     use(tools.look_around, target="red box")
-    assert "turn 120" in use(tools.look_around, target="blue box").content   # another target
+    assert "Call explore" in use(tools.look_around, target="blue box").content   # another target
 
 
 def test_a_close_look_at_the_targets_box_tells_it_from_what_stands_in_front(tools, car, vision):
@@ -1561,9 +1572,21 @@ def test_explore_without_a_target_during_a_search_looks_for_that_target(tools, c
     # the AI called explore without the black slipper while finding it (real car, 2026-11-25)
     car.range_m = 2.0
     use(tools.look_around, target="red box")              # the search: not seen
-    vision.answers = ["no", "no", "no", "no", "no", "middle"]
+    vision.answers = ["middle"]                           # stop 1: look_around's pictures; stop 2: ahead
     text = use(tools.explore, stops=3).content
     assert text.startswith("Explored for the red box: at stop 2 it was seen")
+
+
+def test_explore_uses_the_pictures_look_around_has_just_taken_here(tools, car, vision):
+    car.range_m = 2.0
+    use(tools.look_around, target="red box")              # not seen: five pictures, five questions
+    looks, asked = len(car.looks), len(vision.questions)
+    use(tools.explore, stops=1, target="red box")
+    assert len(car.looks) == looks and len(vision.questions) == asked   # nothing asked again
+    use(tools.drive, distance_m=0.3)                      # somewhere else: it looks again
+    asked = len(vision.questions)
+    use(tools.explore, stops=1, target="red box")
+    assert sum(q.startswith(WHERE_STARTS) for q in vision.questions[asked:]) == 5
 
 
 @pytest.mark.parametrize("floor_top, free, moves_made", [
@@ -1581,13 +1604,14 @@ def test_explore_does_not_drive_on_where_the_camera_sees_little_empty_floor(tool
 
 
 @pytest.mark.parametrize("range_m, floor_top, step_m", [
-    (0.9, 0.5, 0.35),     # the sensor leaves 0.9 m: 0.35 m, keeping 0.55 m for a turn (twin, 2026-11-28)
-    (2.0, 0.7, 0.35),     # the camera sees less: 0.9 m of empty floor (the twin's floor table)
-    (2.0, "", 0.5)])      # the camera question got no answer: the sensor alone
+    (0.9, [0.5, 0.7], 0.35),   # the sensor leaves 0.9 m: 0.35 m, keeping 0.55 m for a turn (twin, 2026-11-28);
+    #                            the sides (0.9 m of floor) are no better
+    (2.0, [0.7], 0.35),        # the camera sees less: 0.9 m of empty floor (the twin's floor table)
+    (2.0, [""], 0.5)])         # the camera question got no answer: the sensor alone
 def test_explore_drives_on_as_far_as_the_sensor_and_the_camera_leave_room(tools, car, vision, range_m,
                                                                           floor_top, step_m):
     car.range_m = range_m
-    vision.floor_top = [floor_top]
+    vision.floor_top = floor_top    # ahead, then the sides
     text = use(tools.explore, stops=2).content
     assert car.moves == [move(1.0, 0.0, pytest.approx(step_m / 0.2, abs=0.05))]
     assert f"Then drove on {step_m:.2g} m." in text
@@ -1632,6 +1656,44 @@ def test_explore_chooses_its_way_away_from_where_it_has_been(pose, visited, step
     assert picar_tools.choose_way(pose, visited, step, freer, 200) == way
 
 
+@pytest.mark.parametrize("pose, visited, step, rooms, way", [
+    # free ahead, and the sides no better: on ahead
+    ((0.0, 0.0, 0.0), [(0.0, 0.0)], 0.35, {"ahead": 0.9, "left": 1.2, "right": 0.5}, ("drive", "", "")),
+    # a side with 0.4 m more empty floor: there (Ferenc, 2026-11-30: "look around where is best to go")
+    ((0.0, 0.0, 0.0), [(0.0, 0.0)], 0.35, {"ahead": 0.9, "left": 1.3, "right": 1.9},
+     ("side", "right", "The camera saw more empty floor to the right (about 1.9 m) than ahead (about 0.9 m)")),
+    # ... unless that side leads back to where it has been: the other one if it is also better
+    ((0.0, 0.0, 0.0), [(0.0, 0.0), (0.33, -0.48)], 0.35, {"ahead": 0.9, "left": 1.3, "right": 1.9},
+     ("side", "left", "The camera saw more empty floor to the left (about 1.3 m) than ahead (about 0.9 m)")),
+    # open floor everywhere (the end of the floor table): ahead
+    ((0.0, 0.0, 0.0), [(0.0, 0.0)], 0.5, {"ahead": 1.9, "left": 1.9, "right": 1.9}, ("drive", "", "")),
+    # no answers about the sides: ahead, as before
+    ((0.0, 0.0, 0.0), [(0.0, 0.0)], 0.35, {"ahead": 0.9, "left": None, "right": None}, ("drive", "", "")),
+    # blocked ahead: the side the camera measured more empty floor on, without asking which looks freer
+    ((0.0, 0.0, 0.0), [(0.0, 0.0)], 0.0, {"ahead": None, "left": 0.5, "right": 1.2},
+     ("turn", "right", "The way ahead was not free and the camera saw more empty floor to the right")),
+])
+def test_explore_goes_where_the_camera_saw_the_most_empty_floor(pose, visited, step, rooms, way):
+    assert picar_tools.choose_way(pose, visited, step, unasked, 200, rooms, 45.0) == way
+
+
+def test_explore_turns_towards_a_side_with_much_more_empty_floor_and_drives_on_there(tools, car, vision):
+    car.range_m = 0.9                  # something 0.9 m ahead; the camera sees open floor to both sides
+    vision.answers = ["a wall, near", "open floor, far", "a chair, near"]
+    text = use(tools.explore, stops=2).content
+    assert car.moves == [move(1.0, 30.0, 45 / 200 / 0.2),              # 45 degrees left: where it looked
+                         move(1.0, 0.0, pytest.approx(0.35 / 0.2))]   # then on, keeping room for a turn
+    assert ("The camera saw more empty floor to the left (about 1.9 m) than ahead (about 0.9 m), so it turned 45 "
+            "degrees left. Then drove on 0.35 m.") in text
+
+
+def test_explore_on_the_real_car_turns_to_a_side_by_its_heads_angle(car, vision):
+    tools = make_tools(car, vision, dataclasses.replace(TWIN, max_pan_deg=40.0))
+    car.range_m = 0.9
+    use(tools.explore, stops=2)
+    assert car.moves[0] == move(1.0, 30.0, 40 / 200 / 0.2) and car.looks[1] == (40.0, 0.0)
+
+
 def test_explore_does_not_turn_back_to_where_it_started(tools, car, vision):
     # in the twin it turned ~270 degrees in a cramped spot and drove back past the start (2026-11-28)
     car.range_m = 0.6                            # never free ahead: it turns at every stop
@@ -1656,10 +1718,10 @@ def test_explore_turns_where_less_than_0_2_m_would_be_left_to_drive(tools, car, 
     assert car.moves == [move(1.0, 30.0, 2.25)]
 
 
-@pytest.mark.parametrize("range_m, asked", [(0.6, 2), (2.0, 1)])
+@pytest.mark.parametrize("range_m, asked", [(0.6, 3), (2.0, 3)])
 def test_explore_asks_about_the_floor_once_per_picture(tools, car, vision, range_m, asked):
-    # blocked: explore asks about the side it turns to, the turn about the floor ahead; free: explore asks
-    # about the floor ahead, and its drive uses that answer
+    # explore asks about both sides at every stop; blocked: the turn asks about the floor ahead; free:
+    # explore asks about the floor ahead, and its drive uses that answer
     car.range_m = range_m
     use(tools.explore, stops=2)
     assert vision.questions.count(picar_tools.FLOOR) == asked
@@ -1668,7 +1730,8 @@ def test_explore_asks_about_the_floor_once_per_picture(tools, car, vision, range
 @pytest.mark.parametrize("floor_top, steering, backed, said", [
     ([0.5], 30.0, False, "so it turned 90 degrees left."),                     # room to the left: as chosen
     ([0.85, 0.5], -30.0, False,                                                # tight to the left: right
-     "but the camera saw only about 0.5 m of empty floor to the left, so it turned 90 degrees right."),
+     "The way ahead was not free and the camera saw more empty floor to the right, so it turned 90 degrees "
+     "right."),
     ([0.85], 30.0, True, "the camera saw little empty floor on either side, so it turned 90 degrees left, "
                          "reversing first.")])
 def test_explore_checks_the_floor_on_the_side_it_turns_to(tools, car, vision, floor_top, steering, backed, said):
@@ -1698,6 +1761,46 @@ def test_explore_ends_when_a_turn_that_reversed_first_still_gets_stuck(tools, ca
     assert "It stopped exploring early:" in text and "before you turn again" in text
 
 
+def test_a_camera_that_sees_nothing_clear_is_covered():
+    # pressed into a plastic bag (real car, 2026-11-30): no edges, little contrast
+    assert picar_tools.covered(camera.as_picture(plain(120)))
+    # nearly black under the office chair, its noise making a few edges (real car, 2026-11-30)
+    dark = np.clip(np.random.default_rng(3).normal(3.5, 6, (48, 64, 3)), 0, 255).astype(np.uint8)
+    assert picar_tools.covered(camera.as_picture(SimpleNamespace(height=48, width=64, encoding="rgb8",
+                                                                 data=dark.tobytes())))
+    assert not picar_tools.covered(camera.as_picture(textured(1)))
+    assert not picar_tools.covered(camera.as_picture(SimpleNamespace(height=2, width=2, encoding="rgb8", data=bytes(12))))
+
+
+def test_explore_backs_up_once_when_the_camera_sees_nothing_clear(tools, car, vision):
+    # pressed into a plastic bag, explore went on judging the floor by pictures of the bag (real car, 2026-11-30)
+    car.range_m = 2.0                                        # the sensor does not hear the bag
+    car.image = plain(120)                                   # after the back-up the picture changes
+    vision.floor_top = [None]                                # and no empty floor in sight
+    text = use(tools.explore, stops=2).content
+    assert car.moves == [move(-1.0, 0.0, 1.0)]               # backed up 0.2 m, then looked again
+    assert ("The camera saw nothing clear ahead (something covers it or is right against it), so it backed up "
+            "0.2 m. Stop 2:") in text and "stopped exploring early" not in text
+
+
+def test_explore_stops_when_the_camera_still_sees_nothing_after_backing_up(tools, car, vision):
+    car.range_m = 2.0
+    car.image = plain(120)
+    vision.floor_top = [None]
+    car.moving = False                                       # the same picture after the back-up
+    text = use(tools.explore, stops=4).content
+    assert car.moves == [move(-1.0, 0.0, 1.0)]
+    assert "It stopped exploring early: the camera still saw nothing clear after backing up" in text
+
+
+def test_a_plain_view_with_empty_floor_in_it_is_not_a_covered_camera(tools, car, vision):
+    # the twin's flat walls look like "nothing clear" even 1.5 m away, but the floor shows below them
+    car.range_m = 2.0
+    car.image = plain(120)
+    use(tools.explore, stops=2)
+    assert car.moves == [move(1.0, 0.0, 0.5 / 0.2)]          # drove on, as anywhere
+
+
 def test_explore_looks_from_at_most_8_stops(tools, car, vision):
     car.range_m = 2.0
     use(tools.explore, stops=20)
@@ -1719,10 +1822,12 @@ def test_explore_writes_a_report_with_every_stop_and_its_pictures(tools, car, vi
     page = report.read_text()
     assert f"A report with the pictures is saved as {report}." in text
     assert page.count("<h2>Stop ") == 2 and page.count("<img ") == 6
-    assert page.index("to the left") < page.index("ahead</b>") < page.index("to the right")   # as the car sees
+    assert (page.index("<b>to the left</b>") < page.index("<b>ahead</b>")
+            < page.index("<b>to the right</b>"))      # as the car sees them
     assert "a white door, near" in page and "Where it started." in page
     assert "Then drove on 0.5 m." in page             # how it got to stop 2
     assert "distance sensor: 2.00 m ahead" in page
+    assert "camera: empty floor about 1.9 m ahead, 1.9 m to the left, 1.9 m to the right" in page
     assert "drive around and tell me what you see" in page
     assert "<li>a white door</li>" in page            # the things seen
 

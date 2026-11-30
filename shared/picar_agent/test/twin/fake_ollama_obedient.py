@@ -50,6 +50,9 @@ def decide(messages):
     if turn:
         state["after"] = [call("approach", target=target)]
         return call("turn", angle_deg=int(turn.group(1)))
+    explore = re.search(r'Call explore with target "([^"]+)"', last)
+    if explore:   # look_around did not see it (since 2026-11-30: explore instead of a blind turn of 120)
+        return call("explore", target=explore.group(1))
     if "turn 120 and call look_around again" in last:
         state["after"] = [call("look_around", target=target)]
         return call("turn", angle_deg=120)
