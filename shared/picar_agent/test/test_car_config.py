@@ -55,7 +55,8 @@ def test_the_real_car_starts_with_the_twins_numbers():
                          "power", "reverse_power", "max_pan_deg",
                          "approach_step_m", "camera_fov_deg",               # 2026-11-24
                          "turn_power", "turn_speed_mps", "start_lag_s", "floor",
-                         "camera_to_front_m"}                               # 2026-11-29, an estimate
+                         "camera_to_front_m",                                # 2026-11-29, an estimate
+                         "down_tilt_deg"}                                    # calibrated 2026-11-30
 
 
 def test_the_real_car_looks_again_after_shorter_approach_steps():
@@ -87,10 +88,17 @@ def test_the_floor_table_is_told_to_the_ai_only_where_it_was_measured(tmp_path):
 
 
 def test_the_real_cars_floor_table_was_measured():
-    # with a basket on the floor, the distance sensor and the model's box (2026-11-24)
+    # with a basket on the floor, the distance sensor and the model's box (2026-11-24; the camera's tilt
+    # recalibrated 2026-11-30: it pointed 6.4 degrees down at tilt 0)
     real = car_config.load_car(str(REAL_FILE))
-    assert real.floor_measured and dict(real.floor)[0.9] == 0.49 and dict(real.floor)[0.7] == 0.93
-    assert "at the bottom edge 0.38 m, 95% of the way down 0.43 m" in words(picar_prompt(real))
+    assert real.floor_measured and dict(real.floor)[0.9] == 0.33 and dict(real.floor)[0.7] == 0.57
+    assert "at the bottom edge 0.27 m, 95% of the way down 0.3 m" in words(picar_prompt(real))
+    assert real.camera_to_front_m == 0.065 and real.down_tilt_deg == -27.7
+
+
+def test_the_look_down_tilt_must_be_below_the_horizon(tmp_path):
+    with pytest.raises(car_config.CarConfigError, match="down_tilt_deg must be degrees below the horizon"):
+        car_config.load_car(settings_with(tmp_path, lambda s: agent(s).update(down_tilt_deg=10.0)))
 
 
 def test_floor_measured_must_be_true_or_false(tmp_path):

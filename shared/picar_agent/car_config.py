@@ -72,6 +72,9 @@ class Car:
     # first part of it does not count as distance. The real car: a 0.2 s drive moved it 4 mm,
     # 0.5 s 5 cm, 0.7 s about 10 cm (2026-11-24). The twin's motors start at once: 0.
     start_lag_s: float = 0.0
+    # The camera's real tilt when the head is set to look down (picar_tools.DOWN_TILT_DEG, -30): the real car's
+    # head tilts less than it is told (calibrated with a basket, 2026-11-30). None: as set (the twin).
+    down_tilt_deg: float = None
 
     @property
     def max_drive_m(self):
@@ -168,6 +171,7 @@ def load_car(spec=None, share=ros_share):
         turn_speed_mps=turn_speed,
         floor_measured=optional_flag(agent, "floor_measured", True, path),
         start_lag_s=start_lag(agent, numbers["max_move_s"], path),
+        down_tilt_deg=optional_down_tilt(agent, path),
     )
 
 
@@ -221,6 +225,17 @@ def optional_flag(params, name, default, path):
     if not isinstance(value, bool):
         raise CarConfigError(f"{path}: picar_agent's {name} must be true or false, not {value!r}")
     return value
+
+
+def optional_down_tilt(params, path):
+    """picar_agent's down_tilt_deg: a tilt below the horizon (-90 to 0 degrees); None if left out."""
+    value = params.get("down_tilt_deg")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not -90 < value < 0:
+        raise CarConfigError(f"{path}: picar_agent's down_tilt_deg must be degrees below the horizon (-90 to 0), "
+                             f"not {value!r}")
+    return float(value)
 
 
 def optional_length(params, name, path):

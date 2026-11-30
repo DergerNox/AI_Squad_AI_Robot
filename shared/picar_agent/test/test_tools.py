@@ -559,6 +559,17 @@ def test_drive_looks_down_and_stops_short_of_a_thing_in_its_way(tools, car, visi
     assert f"Looking down, the camera saw box about {room + picar_tools.PATH_KEEP_M:.2f} m ahead" in text
 
 
+def test_looking_down_uses_the_cameras_real_tilt(car, vision):
+    # the real car's head, told -30, points -27.7 (calibrated with a basket, 2026-11-30): things look further
+    tools = make_tools(car, vision, dataclasses.replace(TWIN, down_tilt_deg=-27.7))
+    vision.standing = [(0.4, 0.2, 0.6, 0.4)]
+    ahead, _ = picar_tools.ground_point(0.4, 0.4, -27.7, 0.17, 62)
+    room = ahead - TWIN.camera_to_front_m - picar_tools.PATH_KEEP_M
+    use(tools.drive, distance_m=0.5)
+    assert (0.0, picar_tools.DOWN_TILT_DEG) in car.looks       # the head is still told -30
+    assert car.moves == [move(1.0, 0.0, pytest.approx(room / 0.2, abs=0.01))]
+
+
 def test_drive_does_not_move_with_a_thing_right_in_front_of_the_wheels(tools, car, vision):
     vision.standing = [(0.0, 0.6, 0.3, 1.0)]          # at the bottom edge, left: below the picture at tilt 0
     text = use(tools.drive, distance_m=0.5).content

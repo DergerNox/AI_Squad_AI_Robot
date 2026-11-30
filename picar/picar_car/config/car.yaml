@@ -105,7 +105,7 @@ picar_agent:
     approach_step_m: 0.3
     length_m: 0.22
     width_m: 0.16             # across the wheels (estimate like the twin's 0.161: measure with a tape)
-    camera_to_front_m: 0.05   # the camera behind the bumper (estimate: measure)
+    camera_to_front_m: 0.065  # the camera behind the distance sensor (calibrated with a basket, 2026-11-30)
     turn_deg_per_m: 200.0     # measure: heading change per metre at full steering
     head_deg_per_s: 150.0     # measure: how fast the camera head turns
     camera_height_m: 0.17
@@ -115,10 +115,14 @@ picar_agent:
     camera_fov_deg: 53.0
     # With tilt 0: how far down the picture an object touches the floor (0.5 = the middle
     # row, 1.0 = the bottom edge), and how far from the bumper it is then. Measure on the car.
-    # Measured 2026-11-24 with a basket on the floor, from the distance sensor and the model's box:
-    # rows 0.65-0.93 for 1.16-0.45 m, fitted by d = 0.329 / (row - 0.400) - 0.165 within 2 cm;
-    # the rows 1.0, 0.95 and 0.6 are from the fit. (A bag at row 0.7 read 0.63 m: a soft bag.)
+    # 2026-11-24 (a basket, the distance sensor and the model's box): rows 0.65-0.93 for 1.16-0.45 m, the
+    # camera then about level (-0.8 deg). 2026-11-30 the same basket sat 0.1-0.15 of the picture higher: at
+    # tilt 0 the camera points 6.4 deg down now (knocked? the head was pressed into a bag that day). The
+    # table is a pinhole camera 0.17 m up, 53 deg wide, tilted -6.4 deg, 0.065 m behind the sensor: it
+    # matched the 4 basket readings (0.46-0.85 m) within 2 cm. Recheck with lookdown_cal.py if the head moves.
     floor_measured: true
-    floor_rows: [1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6]
-    floor_distances_m: [0.38, 0.43, 0.49, 0.57, 0.66, 0.78, 0.93, 1.15, 1.48]
+    floor_rows: [1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.45]
+    floor_distances_m: [0.27, 0.3, 0.33, 0.38, 0.43, 0.49, 0.57, 0.68, 0.84, 1.07, 1.45, 2.22]
+    # Looking down (tilt -30) the camera really points -27.7 deg (6 basket readings 0.13-0.85 m, within 2.5 cm)
+    down_tilt_deg: -27.7
     own_parts: "its wheels and parts of its body"   # say what colour they are on the real car

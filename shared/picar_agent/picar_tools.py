@@ -379,11 +379,12 @@ pan_deg 0 and tilt_deg 0 look straight ahead.""")
         if not answer:
             return None
         band = car.width_m / 2 + PATH_MARGIN_M
+        tilt = DOWN_TILT_DEG if car.down_tilt_deg is None else car.down_tilt_deg   # where it really points
         nearest, what = math.inf, ""
         for name, x1, _, x2, y2 in boxes_in(answer):
             # where it touches the floor: its box's bottom edge, from its left to its right end
-            left = ground_point(y2, x1, DOWN_TILT_DEG, car.camera_height_m, car.camera_fov_deg)
-            right = ground_point(y2, x2, DOWN_TILT_DEG, car.camera_height_m, car.camera_fov_deg)
+            left = ground_point(y2, x1, tilt, car.camera_height_m, car.camera_fov_deg)
+            right = ground_point(y2, x2, tilt, car.camera_height_m, car.camera_fov_deg)
             if left is None or right is None or right[1] < -band or left[1] > band:
                 continue   # far away (above the horizon), or clear of the wheels
             ahead = max(0.0, left[0] - car.camera_to_front_m)
